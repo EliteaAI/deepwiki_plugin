@@ -65,6 +65,11 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import MermaidDiagram from './components/MermaidDiagram';
 import CodeBlock from './components/CodeBlock';
+import {
+  classifyWikiHref,
+  normalizeHeadingId,
+  resolveWikiPageLink,
+} from './utils/wikiLinks';
 import CodeMirror from '@uiw/react-codemirror';
 import { markdown as markdownLang } from '@codemirror/lang-markdown';
 import { oneDark } from '@codemirror/theme-one-dark';
@@ -718,6 +723,13 @@ function DeepWikiApp() {
 
   // Chat drawer state
   const [chatOpen, setChatOpen] = useState(false);
+
+  // Pending scroll action after navigating to another wiki page via markdown link
+  const pendingNavigationScrollRef = useRef(null);
+  const [linkNotice, setLinkNotice] = useState(null);
+  const sidebarContainerRef = useRef(null);
+  const selectedSidebarItemRef = useRef(null);
+  const pendingSidebarScrollRef = useRef(null);
 
   const bucketName = useMemo(() => {
     const name = getBucketName(toolkit);
@@ -1598,6 +1610,141 @@ function DeepWikiApp() {
   }
 
   // Check if wiki was updated less than 24 hours ago
+  const scrollToHeadingId = useCallback((rawHash) => {
+    if (!rawHash) return false;
+    const targetElement =
+      document.getElementById(rawHash) ||
+      document.getElementById(normalizeHeadingId(rawHash));
+    if (targetElement) {
+      targetElement.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return true;
+    }
+    return false;
+  }, []);
+
+  useEffect(() => {
+    if (pageLoading || !pendingNavigationScrollRef.current) return;
+    const pending = pendingNavigationScrollRef.current;
+    pendingNavigationScrollRef.current = null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      if (pending.hash && scrollToHeadingId(pending.hash)) {
+        return;
+      }
+      if (pending.scrollTop || pending.hash) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    });
+
+    return () => window.cancelAnimationFrame(rafId);
+  }, [pageContent, pageLoading, scrollToHeadingId]);
+
+  const scrollSidebarItemIntoView = useCallback(() => {
+    const container = sidebarContainerRef.current;
+    const item = selectedSidebarItemRef.current;
+    if (!container || !item) return false;
+    const containerRect = container.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    const isFullyVisible =
+      itemRect.top >= containerRect.top && itemRect.bottom <= containerRect.bottom;
+    if (!isFullyVisible) {
+      const targetTop =
+        container.scrollTop +
+        (itemRect.top - containerRect.top) -
+        (container.clientHeight - itemRect.height) / 2;
+      container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    }
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!pendingSidebarScrollRef.current || pendingSidebarScrollRef.current.waitForSectionId) {
+      return;
+    }
+    pendingSidebarScrollRef.current = null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      scrollSidebarItemIntoView();
+    });
+
+    return () => window.cancelAnimationFrame(rafId);
+  }, [currentPage, scrollSidebarItemIntoView]);
+
+  const resolveLinkTarget = useCallback(
+    (href) => resolveWikiPageLink(href, { wikiStructure, artifactsList, currentPage }),
+    [wikiStructure, artifactsList, currentPage],
+  );
+
+  const handleWikiLinkNavigate = useCallback(
+    (href) => {
+      const classified = classifyWikiHref(href);
+
+      if (classified.kind === 'anchor') {
+        scrollToHeadingId(classified.hash);
+        return;
+      }
+
+      if (classified.kind !== 'wiki') {
+        return;
+      }
+
+      const match = resolveWikiPageLink(href, {
+        wikiStructure,
+        artifactsList,
+        currentPage,
+      });
+
+      if (!match) {
+        setLinkNotice('Linked page was not found in this wiki version.');
+        return;
+      }
+
+      setLinkNotice(null);
+
+      const needsSectionExpand = Boolean(
+        match.sectionId && !expandedSections[match.sectionId]
+      );
+      if (match.sectionId && needsSectionExpand) {
+        setExpandedSections(prev => (
+          prev[match.sectionId] ? prev : { ...prev, [match.sectionId]: true }
+        ));
+      }
+
+      const isSamePage = Boolean(
+        currentPage &&
+        (currentPage.filename && match.page.filename
+          ? currentPage.filename === match.page.filename
+          : currentPage.id === match.page.id)
+      );
+
+      pendingSidebarScrollRef.current = {
+        waitForSectionId: needsSectionExpand ? match.sectionId : null,
+      };
+
+      if (isSamePage) {
+        if (!needsSectionExpand) {
+          pendingSidebarScrollRef.current = null;
+          window.requestAnimationFrame(() => {
+            scrollSidebarItemIntoView();
+          });
+        }
+        if (!match.hash || !scrollToHeadingId(match.hash)) {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        return;
+      }
+
+      if (bucketName) {
+        pendingNavigationScrollRef.current = {
+          hash: match.hash || '',
+          scrollTop: !match.hash,
+        };
+        loadPageFromArtifact(bucketName, match.page);
+      }
+    },
+    [artifactsList, bucketName, currentPage, expandedSections, scrollSidebarItemIntoView, scrollToHeadingId, wikiStructure],
+  );
+
   const isWikiFresh = () => {
     if (!lastModifiedDate) return false;
     const now = new Date();
@@ -2484,13 +2631,25 @@ function DeepWikiApp() {
 
   // Render hierarchical navigation
   const renderSidebarNavigation = () => {
+    const isSelectedPage = (page) => Boolean(
+      currentPage &&
+      (currentPage.filename && page.filename
+        ? currentPage.filename === page.filename
+        : currentPage.id === page.id)
+    );
+
     if ((!wikiStructure?.sections || wikiStructure.sections.length === 0) && Array.isArray(artifactsList) && artifactsList.length > 0) {
       return artifactsList.map((page) => {
+        const selected = isSelectedPage(page);
         return (
           <Box key={page.id} sx={{ mb: 0.5 }}>
             <ListItemButton
-              onClick={() => (bucketName ? loadPageFromArtifact(bucketName, page) : null)}
-              selected={currentPage?.id === page.id}
+              ref={selected ? selectedSidebarItemRef : null}
+              onClick={() => {
+                pendingSidebarScrollRef.current = null;
+                if (bucketName) loadPageFromArtifact(bucketName, page);
+              }}
+              selected={selected}
               sx={{
                 py: 1,
                 px: 2.5,
@@ -2512,7 +2671,7 @@ function DeepWikiApp() {
                 variant="body2"
                 sx={{
                   ...designTokens.typography.labelMedium,
-                  color: currentPage?.id === page.id ? 'text.primary' : 'text.secondary',
+                  color: selected ? 'text.primary' : 'text.secondary',
                 }}
               >
                 {page.title}
@@ -2536,11 +2695,16 @@ function DeepWikiApp() {
     return wikiStructure.sections.map((section) => {
       // Handle standalone files (no subsections)
       if (section.isStandalone) {
+        const selected = isSelectedPage(section);
         return (
           <Box key={section.id} sx={{ mb: 0.5 }}>
             <ListItemButton
-              onClick={() => (bucketName ? loadPageFromArtifact(bucketName, section) : null)}
-              selected={currentPage?.id === section.id}
+              ref={selected ? selectedSidebarItemRef : null}
+              onClick={() => {
+                pendingSidebarScrollRef.current = null;
+                if (bucketName) loadPageFromArtifact(bucketName, section);
+              }}
+              selected={selected}
               sx={{
                 py: 1,
                 px: 2.5,
@@ -2558,7 +2722,7 @@ function DeepWikiApp() {
               }}
             >
               <DescriptionIcon sx={{ fontSize: 18, mr: 1.5, color: 'text.secondary' }} />
-              <Typography variant="body2" sx={{ ...designTokens.typography.labelMedium, color: currentPage?.id === section.id ? 'text.primary' : 'text.secondary' }}>
+              <Typography variant="body2" sx={{ ...designTokens.typography.labelMedium, color: selected ? 'text.primary' : 'text.secondary' }}>
                 {section.title}
               </Typography>
             </ListItemButton>
@@ -2591,13 +2755,31 @@ function DeepWikiApp() {
             </Box>
           </ListItemButton>
           
-          <Collapse in={expandedSections[section.id]} timeout="auto" unmountOnExit>
+          <Collapse
+            in={expandedSections[section.id]}
+            timeout="auto"
+            unmountOnExit
+            onEntered={() => {
+              if (pendingSidebarScrollRef.current?.waitForSectionId === section.id) {
+                pendingSidebarScrollRef.current = null;
+                window.requestAnimationFrame(() => {
+                  scrollSidebarItemIntoView();
+                });
+              }
+            }}
+          >
           <List component="div" disablePadding>
-            {section.subsections?.map((subsection, idx) => (
+            {section.subsections?.map((subsection, idx) => {
+              const selected = isSelectedPage(subsection);
+              return (
               <ListItemButton
-                key={subsection.id || idx}
-                selected={currentPage?.id === subsection.id}
-                onClick={() => (bucketName ? loadPageFromArtifact(bucketName, subsection) : null)}
+                key={subsection.filename || subsection.id || idx}
+                ref={selected ? selectedSidebarItemRef : null}
+                selected={selected}
+                onClick={() => {
+                  pendingSidebarScrollRef.current = null;
+                  if (bucketName) loadPageFromArtifact(bucketName, subsection);
+                }}
                 sx={{
                   pl: 5.5,
                   pr: 2.5,
@@ -2617,11 +2799,12 @@ function DeepWikiApp() {
                   }
                 }}
               >
-                <Typography variant="body2" sx={{ ...designTokens.typography.bodyMedium, color: currentPage?.id === subsection.id ? 'text.primary' : 'text.secondary' }}>
+                <Typography variant="body2" sx={{ ...designTokens.typography.bodyMedium, color: selected ? 'text.primary' : 'text.secondary' }}>
                   {subsection.title}
                 </Typography>
               </ListItemButton>
-            ))}
+              );
+            })}
           </List>
         </Collapse>
         </Box>
@@ -3789,6 +3972,7 @@ ${errorInfo.mermaidCode}
       <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: 'background.default' }}>
         {/* Left Sidebar - Navigation */}
         <Box
+          ref={sidebarContainerRef}
           sx={{
             width: SIDEBAR_WIDTH,
             flexShrink: 0,
@@ -4016,6 +4200,8 @@ ${errorInfo.mermaidCode}
                   fixingBlockIndex={fixingBlockIndex}
                   onQuickFix={handleQuickFix}
                   onNavigateToError={handleNavigateToError}
+                  resolveLinkTarget={resolveLinkTarget}
+                  onNavigateLink={handleWikiLinkNavigate}
                 />
               ) : (
                 <Box textAlign="center" py={8}>
@@ -4586,6 +4772,22 @@ ${errorInfo.mermaidCode}
         </Alert>
       </Snackbar>
 
+      {/* Unresolved Wiki Link Notice */}
+      <Snackbar
+        open={!!linkNotice}
+        autoHideDuration={4000}
+        onClose={() => setLinkNotice(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
+      >
+        <Alert
+          onClose={() => setLinkNotice(null)}
+          severity="info"
+          sx={{ width: '100%', alignItems: 'center' }}
+        >
+          {linkNotice}
+        </Alert>
+      </Snackbar>
+
       {/* Mermaid Fix Diff Modal */}
       <Dialog
         open={showDiffModal}
@@ -4808,6 +5010,16 @@ ${errorInfo.mermaidCode}
 
 export default DeepWikiApp;
 
+const extractChildrenText = (node) => {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractChildrenText).join('');
+  if (typeof node === 'object' && node.props && node.props.children !== undefined) {
+    return extractChildrenText(node.props.children);
+  }
+  return '';
+};
+
 const WikiPage = memo(props => {
   const {
     currentPage,
@@ -4817,6 +5029,8 @@ const WikiPage = memo(props => {
     fixingBlockIndex,
     onQuickFix,
     onNavigateToError,
+    resolveLinkTarget,
+    onNavigateLink,
   } = props;
 
   return (
@@ -5019,35 +5233,94 @@ const WikiPage = memo(props => {
             ),
             // Override pre to prevent wrapping our custom components
             pre: ({ children }) => <>{children}</>,
+            // Intercept relative wiki links & anchors so iframe never navigates to 404
+            a: ({ node, href, children, ...linkProps }) => {
+              const classified = classifyWikiHref(href);
+
+              if (classified.kind === 'blocked') {
+                return <span {...linkProps}>{children}</span>;
+              }
+
+              if (classified.kind === 'external') {
+                return (
+                  <a
+                    href={classified.href}
+                    {...(classified.openInNewTab ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
+                    {...linkProps}
+                  >
+                    {children}
+                  </a>
+                );
+              }
+
+              if (classified.kind === 'anchor') {
+                return (
+                  <a
+                    href={`#${classified.hash}`}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigateLink?.(href);
+                    }}
+                    {...linkProps}
+                  >
+                    {children}
+                  </a>
+                );
+              }
+
+              if (classified.kind === 'wiki') {
+                const resolved = resolveLinkTarget?.(href);
+                const safeHref = resolved
+                  ? `#wiki/${encodeURIComponent(resolved.relPath)}${resolved.hash ? `#${encodeURIComponent(resolved.hash)}` : ''}`
+                  : '#';
+                return (
+                  <a
+                    href={safeHref}
+                    title={resolved ? resolved.page.title : linkProps.title}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigateLink?.(href);
+                    }}
+                    {...linkProps}
+                  >
+                    {children}
+                  </a>
+                );
+              }
+
+              return (
+                <a
+                  href={href || '#'}
+                  onClick={(e) => e.preventDefault()}
+                  {...linkProps}
+                >
+                  {children}
+                </a>
+              );
+            },
             // Add IDs to headings for TOC navigation
             h1: ({ children }) => {
-              const text = String(children);
-              const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-');
+              const id = normalizeHeadingId(extractChildrenText(children));
               return <h1 id={id}>{children}</h1>;
             },
             h2: ({ children }) => {
-              const text = String(children);
-              const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-');
+              const id = normalizeHeadingId(extractChildrenText(children));
               return <h2 id={id}>{children}</h2>;
             },
             h3: ({ children }) => {
-              const text = String(children);
-              const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-');
+              const id = normalizeHeadingId(extractChildrenText(children));
               return <h3 id={id}>{children}</h3>;
             },
             h4: ({ children }) => {
-              const text = String(children);
-              const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-');
+              const id = normalizeHeadingId(extractChildrenText(children));
               return <h4 id={id}>{children}</h4>;
             },
             h5: ({ children }) => {
-              const text = String(children);
-              const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-');
+              const id = normalizeHeadingId(extractChildrenText(children));
               return <h5 id={id}>{children}</h5>;
             },
             h6: ({ children }) => {
-              const text = String(children);
-              const id = text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-');
+              const id = normalizeHeadingId(extractChildrenText(children));
               return <h6 id={id}>{children}</h6>;
             },
             code: (() => {
