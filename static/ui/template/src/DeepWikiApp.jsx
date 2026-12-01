@@ -727,6 +727,9 @@ function DeepWikiApp() {
   // Pending scroll action after navigating to another wiki page via markdown link
   const pendingNavigationScrollRef = useRef(null);
   const [linkNotice, setLinkNotice] = useState(null);
+  const sidebarContainerRef = useRef(null);
+  const selectedSidebarItemRef = useRef(null);
+  const pendingSidebarScrollRef = useRef(null);
 
   const bucketName = useMemo(() => {
     const name = getBucketName(toolkit);
@@ -1636,6 +1639,37 @@ function DeepWikiApp() {
     return () => window.cancelAnimationFrame(rafId);
   }, [pageContent, pageLoading, scrollToHeadingId]);
 
+  const scrollSidebarItemIntoView = useCallback(() => {
+    const container = sidebarContainerRef.current;
+    const item = selectedSidebarItemRef.current;
+    if (!container || !item) return false;
+    const containerRect = container.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    const isFullyVisible =
+      itemRect.top >= containerRect.top && itemRect.bottom <= containerRect.bottom;
+    if (!isFullyVisible) {
+      const targetTop =
+        container.scrollTop +
+        (itemRect.top - containerRect.top) -
+        (container.clientHeight - itemRect.height) / 2;
+      container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    }
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!pendingSidebarScrollRef.current || pendingSidebarScrollRef.current.waitForSectionId) {
+      return;
+    }
+    pendingSidebarScrollRef.current = null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      scrollSidebarItemIntoView();
+    });
+
+    return () => window.cancelAnimationFrame(rafId);
+  }, [currentPage, scrollSidebarItemIntoView]);
+
   const resolveLinkTarget = useCallback(
     (href) => resolveWikiPageLink(href, { wikiStructure, artifactsList, currentPage }),
     [wikiStructure, artifactsList, currentPage],
@@ -1667,7 +1701,10 @@ function DeepWikiApp() {
 
       setLinkNotice(null);
 
-      if (match.sectionId) {
+      const needsSectionExpand = Boolean(
+        match.sectionId && !expandedSections[match.sectionId]
+      );
+      if (match.sectionId && needsSectionExpand) {
         setExpandedSections(prev => (
           prev[match.sectionId] ? prev : { ...prev, [match.sectionId]: true }
         ));
@@ -1680,7 +1717,17 @@ function DeepWikiApp() {
           : currentPage.id === match.page.id)
       );
 
+      pendingSidebarScrollRef.current = {
+        waitForSectionId: needsSectionExpand ? match.sectionId : null,
+      };
+
       if (isSamePage) {
+        if (!needsSectionExpand) {
+          pendingSidebarScrollRef.current = null;
+          window.requestAnimationFrame(() => {
+            scrollSidebarItemIntoView();
+          });
+        }
         if (!match.hash || !scrollToHeadingId(match.hash)) {
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }
@@ -1695,7 +1742,7 @@ function DeepWikiApp() {
         loadPageFromArtifact(bucketName, match.page);
       }
     },
-    [artifactsList, bucketName, currentPage, scrollToHeadingId, wikiStructure],
+    [artifactsList, bucketName, currentPage, expandedSections, scrollSidebarItemIntoView, scrollToHeadingId, wikiStructure],
   );
 
   const isWikiFresh = () => {
@@ -2597,7 +2644,11 @@ function DeepWikiApp() {
         return (
           <Box key={page.id} sx={{ mb: 0.5 }}>
             <ListItemButton
-              onClick={() => (bucketName ? loadPageFromArtifact(bucketName, page) : null)}
+              ref={selected ? selectedSidebarItemRef : null}
+              onClick={() => {
+                pendingSidebarScrollRef.current = null;
+                if (bucketName) loadPageFromArtifact(bucketName, page);
+              }}
               selected={selected}
               sx={{
                 py: 1,
@@ -2648,7 +2699,11 @@ function DeepWikiApp() {
         return (
           <Box key={section.id} sx={{ mb: 0.5 }}>
             <ListItemButton
-              onClick={() => (bucketName ? loadPageFromArtifact(bucketName, section) : null)}
+              ref={selected ? selectedSidebarItemRef : null}
+              onClick={() => {
+                pendingSidebarScrollRef.current = null;
+                if (bucketName) loadPageFromArtifact(bucketName, section);
+              }}
               selected={selected}
               sx={{
                 py: 1,
@@ -2700,15 +2755,31 @@ function DeepWikiApp() {
             </Box>
           </ListItemButton>
           
-          <Collapse in={expandedSections[section.id]} timeout="auto" unmountOnExit>
+          <Collapse
+            in={expandedSections[section.id]}
+            timeout="auto"
+            unmountOnExit
+            onEntered={() => {
+              if (pendingSidebarScrollRef.current?.waitForSectionId === section.id) {
+                pendingSidebarScrollRef.current = null;
+                window.requestAnimationFrame(() => {
+                  scrollSidebarItemIntoView();
+                });
+              }
+            }}
+          >
           <List component="div" disablePadding>
             {section.subsections?.map((subsection, idx) => {
               const selected = isSelectedPage(subsection);
               return (
               <ListItemButton
                 key={subsection.filename || subsection.id || idx}
+                ref={selected ? selectedSidebarItemRef : null}
                 selected={selected}
-                onClick={() => (bucketName ? loadPageFromArtifact(bucketName, subsection) : null)}
+                onClick={() => {
+                  pendingSidebarScrollRef.current = null;
+                  if (bucketName) loadPageFromArtifact(bucketName, subsection);
+                }}
                 sx={{
                   pl: 5.5,
                   pr: 2.5,
@@ -3901,6 +3972,7 @@ ${errorInfo.mermaidCode}
       <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: 'background.default' }}>
         {/* Left Sidebar - Navigation */}
         <Box
+          ref={sidebarContainerRef}
           sx={{
             width: SIDEBAR_WIDTH,
             flexShrink: 0,
