@@ -165,6 +165,9 @@ class UnifiedRetriever:
         apply_expansion: bool = True,
         path_prefix: Optional[str] = None,
         cluster_id: Optional[int] = None,
+        *,
+        symbol_types: Optional[List[str]] = None,
+        is_doc: Optional[bool] = None,
     ) -> List[Document]:
         """Hybrid search + optional 1-hop graph expansion.
 
@@ -183,7 +186,7 @@ class UnifiedRetriever:
 
         embedding = self._embed(query)
 
-        raw = self.db.search_hybrid(
+        hybrid_kwargs: Dict[str, Any] = dict(
             query=query,
             embedding=embedding,
             path_prefix=path_prefix,
@@ -194,6 +197,17 @@ class UnifiedRetriever:
             fts_k=FTS_POOL,
             vec_k=VEC_POOL,
         )
+        if symbol_types is not None:
+            hybrid_kwargs["symbol_types"] = symbol_types
+        if is_doc is not None:
+            hybrid_kwargs["is_doc"] = is_doc
+
+        try:
+            raw = self.db.search_hybrid(**hybrid_kwargs)
+        except TypeError:
+            hybrid_kwargs.pop("symbol_types", None)
+            hybrid_kwargs.pop("is_doc", None)
+            raw = self.db.search_hybrid(**hybrid_kwargs)
 
         docs = [_node_to_document(r) for r in raw]
         for doc in docs:
@@ -232,19 +246,29 @@ class UnifiedRetriever:
 
         embedding = self._embed(query)
 
-        # Fetch a larger pool and filter to docs client-side
-        # (avoids needing a separate doc-only FTS5 table)
-        pool_size = max(k * 5, 50)
+        pool_size = max(k * 3, k, 25)
 
-        raw = self.db.search_hybrid(
-            query=query,
-            embedding=embedding,
-            fts_weight=self.fts_weight,
-            vec_weight=self.vec_weight,
-            limit=pool_size,
-            fts_k=pool_size,
-            vec_k=pool_size,
-        )
+        try:
+            raw = self.db.search_hybrid(
+                query=query,
+                embedding=embedding,
+                fts_weight=self.fts_weight,
+                vec_weight=self.vec_weight,
+                limit=pool_size,
+                fts_k=pool_size,
+                vec_k=pool_size,
+                is_doc=True,
+            )
+        except TypeError:
+            raw = self.db.search_hybrid(
+                query=query,
+                embedding=embedding,
+                fts_weight=self.fts_weight,
+                vec_weight=self.vec_weight,
+                limit=max(k * 5, 50),
+                fts_k=max(k * 5, 50),
+                vec_k=max(k * 5, 50),
+            )
 
         doc_results = []
         for r in raw:
