@@ -71,7 +71,19 @@ _FILE_SCAN_CAP_CHARS = MAX_SURFACE_SCAN_CHARS * 10
 # of matchers. Skip the full matcher pass for them UNLESS the node is a
 # proto/IDL schema (``_match_grpc`` needs it) or lives in one of these
 # doc-with-surfaces file types (BDD .feature/.story, GraphQL SDL).
-_DOC_SURFACE_FILE_SUFFIXES = (".feature", ".story", ".graphql", ".gql")
+_DOC_SURFACE_FILE_SUFFIXES = (
+    ".feature",
+    ".story",
+    ".graphql",
+    ".gql",
+    ".swagger.yaml",
+    ".swagger.yml",
+    ".openapi.yaml",
+    ".openapi.yml",
+    ".openapi.json",
+    ".wsdl",
+    ".xsd",
+)
 
 
 class APISurface(TypedDict):

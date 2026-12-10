@@ -154,6 +154,7 @@ class FilesystemRepositoryIndexer:
         # Set when the document stream was reduced by _retain_documents:
         # aggregates of the full stream (count, stats, sources, files).
         self._doc_summary = None
+        self._kv_catalog_files = []
         self._doc_type_counts = {
             'text': 0,
             'code': 0,
@@ -256,6 +257,7 @@ class FilesystemRepositoryIndexer:
     def _try_load_from_cache(self, repo_identifier: str, repo_path: str) -> Optional[Dict[str, Any]]:
         """Try to load complete index from cache (graph + vectorstore + docs)."""
         self._doc_summary = None
+        self._kv_catalog_files = []
         try:
             commit_hash = self._last_commit_hash
             
@@ -302,6 +304,7 @@ class FilesystemRepositoryIndexer:
         """Build index from filesystem using Enhanced Unified Graph Builder"""
         logger.info(f"Building filesystem index for {repo_path}")
         self._doc_summary = None
+        self._kv_catalog_files = []
         if this and getattr(this, 'module', None):
             this.module.invocation_thinking("I am on phase indexing\nDiscovering & filtering repository files...\nReasoning: Apply inclusion/exclusion rules to bound analysis scope.\nNext: Run unified graph analysis on accepted files.")
         
@@ -350,6 +353,9 @@ class FilesystemRepositoryIndexer:
             # ``run_cross_language_linker`` as L0 evidence in Phase 1c.
             self._parser_cross_language_relationships = list(
                 getattr(analysis, 'cross_language_relationships', []) or []
+            )
+            self._kv_catalog_files = list(
+                getattr(analysis, 'kv_catalog_files', []) or []
             )
             
             # Apply post-processing to add repository metadata
@@ -855,6 +861,22 @@ class FilesystemRepositoryIndexer:
                         logger.warning("Phase 1c enrichment failed (non-fatal): %s", exc)
 
                     udb.from_networkx(self.relationship_graph)
+
+                    kv_files = getattr(self, "_kv_catalog_files", None)
+                    if kv_files:
+                        try:
+                            from .kv_catalog import upsert_kv_catalog
+                            kv_count = upsert_kv_catalog(udb.conn, kv_files)
+                            if kv_count:
+                                logger.info(
+                                    "Unified DB: %d KV catalog entries indexed",
+                                    kv_count,
+                                )
+                        except Exception as kv_exc:
+                            logger.warning(
+                                "Unified DB KV catalog write failed (non-fatal): %s",
+                                kv_exc,
+                            )
 
                     # Phase 1b — Populate vector embeddings (repo_vec table).
                     # This enables hybrid FTS5+Vec search and semantic edge

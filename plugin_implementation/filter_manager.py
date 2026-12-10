@@ -131,18 +131,21 @@ class FilterManager:
             return extensions
         
         # If no specific extensions defined, allow common code and doc extensions
+        from .constants import DOCUMENTATION_EXTENSIONS_SET
+
         return {
             # Code files
             '.py', '.js', '.ts', '.jsx', '.tsx', '.java', '.go', '.cs',
             '.cpp', '.cc', '.cxx', '.c++', '.c', '.h', '.hpp', '.hh', '.hxx',  # C/C++ complete
             '.rb', '.php', '.rs', '.kt', '.scala', '.swift', '.dart', '.r', '.m',
+            '.gs', '.gsx', '.gsp', '.gst', '.gr', '.grs', '.gosu',
             '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd',
             # Config files
-            '.json', '.yaml', '.yml', '.toml', '.xml', '.ini', '.cfg', '.conf',
+            '.json', '.yaml', '.yml', '.toml', '.xml', '.ini', '.cfg', '.conf', '.properties',
             # Build files
             '.gradle', '.kts',
             # Schema / IDL files
-            '.wsdl', '.xsd', '.proto',
+            '.wsdl', '.xsd', '.proto', '.graphql', '.gql',
             # Infrastructure as Code
             '.tf', '.tfvars', '.hcl',
             # Module definition files
@@ -152,10 +155,10 @@ class FilterManager:
             # Web files
             '.html', '.htm', '.css', '.scss', '.sass', '.less',
             # Data files
-            '.sql', '.csv', '.tsv',
+            '.sql', '.ddl', '.csv', '.tsv',
             # Other
-            '.dockerfile', '.gitignore', '.gitattributes'
-        }
+            '.dockerfile', '.gitignore', '.gitattributes',
+        } | set(DOCUMENTATION_EXTENSIONS_SET)
     
     def _get_max_file_size(self) -> float:
         """Get maximum file size in MB"""

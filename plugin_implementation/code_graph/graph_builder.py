@@ -33,6 +33,15 @@ from ..parsers.rust_visitor_parser import RustVisitorParser
 from ..parsers.javascript_visitor_parser import JavaScriptVisitorParser
 from ..parsers.python_parser import PythonParser
 from ..parsers.typescript_enhanced_parser import TypeScriptEnhancedParser
+from ..parsers.gosu_parser import GosuParser
+from ..parsers.structured_xml_parser import parse_structured_xml_file
+from ..parsers.structured_config_parser import (
+    is_likely_binary,
+    parse_graphql,
+    parse_properties_file,
+    parse_yaml_or_json,
+    parse_zip_bundle,
+)
 from ..utils.resource_monitor import resource_monitor
 
 logger = logging.getLogger(__name__)
@@ -157,6 +166,7 @@ class BasicSymbol:
     docstring: Optional[str] = None
     parameters: List[str] = field(default_factory=list)
     return_type: Optional[str] = None
+    structured_refs: List[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -191,6 +201,7 @@ class UnifiedAnalysis:
     language_stats: Dict[str, Any] = field(default_factory=dict)
     rich_languages: Set[str] = field(default_factory=set)             # Languages with rich analysis
     basic_languages: Set[str] = field(default_factory=set)            # Languages with basic analysis
+    kv_catalog_files: List[Any] = field(default_factory=list)         # Large .properties files for KV catalog
 
 
 class EnhancedUnifiedGraphBuilder:
@@ -227,6 +238,13 @@ class EnhancedUnifiedGraphBuilder:
         '.scala': 'scala',
         '.sql': 'sql',    # DDL — handled by sql_extractor (not tree-sitter)
         '.ddl': 'sql',
+        '.gs': 'gosu',
+        '.gsx': 'gosu',
+        '.gsp': 'gosu',
+        '.gst': 'gosu',
+        '.gr': 'gosu',
+        '.grs': 'gosu',
+        '.gosu': 'gosu',
     }    
     # Documentation file extensions — imported from constants.py (single source of truth)
     DOCUMENTATION_EXTENSIONS = _DOC_EXTENSIONS_MAP
@@ -245,7 +263,9 @@ class EnhancedUnifiedGraphBuilder:
             'javascript': JavaScriptVisitorParser(),
             'typescript': TypeScriptEnhancedParser(),
             'rust': RustVisitorParser(),
+            'gosu': GosuParser(),
         }
+        self._kv_catalog_files: List[Any] = []
         
         # Configuration
         self.max_workers = max_workers
@@ -524,6 +544,7 @@ class EnhancedUnifiedGraphBuilder:
         
         # Store repo_path for relative path calculations
         self.repo_path = repo_path
+        self._kv_catalog_files = []
         
         if this and getattr(this, 'module', None):
             this.module.invocation_thinking("I am on phase parsing\nDiscovering files by language\nReasoning: Establish language clusters to select rich vs basic parsing strategies.\nNext: Parse each language set with appropriate tier.")
@@ -611,6 +632,15 @@ class EnhancedUnifiedGraphBuilder:
         except Exception as exc:
             logger.warning("ORM linking failed (non-fatal): %s", exc)
 
+        # Phase 3b.2: Link structured config/schema references & enhancements
+        try:
+            from .config_code_linker import link_config_and_schema_to_code
+            cfg_edges = link_config_and_schema_to_code(unified_graph)
+            if cfg_edges:
+                logger.info("Config/code linking merged: %d cross_language edge(s)", cfg_edges)
+        except Exception as exc:
+            logger.warning("Config/code linking failed (non-fatal): %s", exc)
+
         # Phase 3.5: Build node index for O(1) lookups (for relationship hints)
         with resource_monitor("graph_builder.build_node_index", logger):
             self._build_node_index(unified_graph)
@@ -650,7 +680,8 @@ class EnhancedUnifiedGraphBuilder:
             cross_language_relationships=cross_lang_rels,
             language_stats=language_stats,
             rich_languages=self.rich_languages,
-            basic_languages=self.basic_languages
+            basic_languages=self.basic_languages,
+            kv_catalog_files=list(getattr(self, '_kv_catalog_files', [])),
         )
         
         # Store analysis for statistics/debugging only when explicitly requested
@@ -830,7 +861,10 @@ class EnhancedUnifiedGraphBuilder:
                 parser._global_method_registry.clear()
             if hasattr(parser, '_global_interface_methods'):
                 parser._global_interface_methods.clear()
-                
+
+            if hasattr(parser, 'clear_registries'):
+                parser.clear_registries()
+
         except Exception as e:
             logger.debug(f"Failed to clear rich parser state: {e}")
     
@@ -1135,6 +1169,9 @@ class EnhancedUnifiedGraphBuilder:
                         'parameters': symbol.parameters if hasattr(symbol, 'parameters') else [],
                         'return_type': symbol.return_type or '' if hasattr(symbol, 'return_type') else '',
                     }
+                    _s_refs = getattr(symbol, 'structured_refs', None)
+                    if _s_refs:
+                        node_attrs['structured_refs'] = list(_s_refs)
                     graph.add_node(node_id, **node_attrs)
                     doc_node_count += 1
 
@@ -2701,22 +2738,43 @@ class EnhancedUnifiedGraphBuilder:
         
         for file_path in file_paths:
             try:
-                # Read file content
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-                
                 # Determine file type (extension first, then known filename)
                 file_extension = Path(file_path).suffix.lower()
                 doc_type = self.DOCUMENTATION_EXTENSIONS.get(file_extension)
                 if not doc_type:
                     doc_type = self.KNOWN_FILENAMES.get(Path(file_path).name, 'text')
-                
-                # Simple text chunking for documentation
-                chunks = self._chunk_text_content(content, file_path, doc_type)
+                rel_path = os.path.relpath(file_path, repo_path)
+
+                # Dispatch structured/binary/compressed config formats without loading huge raw files
+                if file_extension == '.gwrules':
+                    chunks = parse_zip_bundle(file_path, doc_type=doc_type)
+                elif is_likely_binary(file_path):
+                    logger.debug(f"Skipping binary file {file_path}")
+                    continue
+                elif doc_type in ('xml', 'schema') or file_extension in {
+                    '.xml', '.xsd', '.xsdi', '.wsdl', '.wsc', '.gx', '.pcf',
+                    '.eti', '.etx', '.eix', '.tti', '.ttx', '.tix', '.dti',
+                    '.descriptor',
+                }:
+                    chunks = parse_structured_xml_file(file_path, doc_type=doc_type)
+                elif file_extension in {'.yaml', '.yml', '.json'}:
+                    chunks = parse_yaml_or_json(file_path, doc_type=doc_type)
+                elif file_extension in {'.gql', '.graphql'}:
+                    chunks = parse_graphql(file_path)
+                elif file_extension == '.properties':
+                    prop_result = parse_properties_file(file_path, rel_path)
+                    if prop_result.get('is_kv_catalog'):
+                        if not hasattr(self, '_kv_catalog_files'):
+                            self._kv_catalog_files = []
+                        self._kv_catalog_files.append((rel_path, file_path))
+                    chunks = prop_result.get('chunks', [])
+                else:
+                    with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read()
+                    chunks = self._chunk_text_content(content, file_path, doc_type)
                 
                 # Create symbols for each text chunk
                 symbols = []
-                rel_path = os.path.relpath(file_path, repo_path)
                 for i, chunk in enumerate(chunks):
                     # Embed file path in chunk content so file-type keywords
                     # (e.g. "yaml", "gradle", "makefile") appear in the vector
@@ -2735,7 +2793,8 @@ class EnhancedUnifiedGraphBuilder:
                         source_text=enriched_content,
                         docstring=chunk.get('summary', ''),
                         parameters=[],
-                        return_type=doc_type
+                        return_type=doc_type,
+                        structured_refs=list(chunk.get('refs') or []),
                     )
                     # Add section ID and order for reconstruction
                     if 'section_id' in chunk:
