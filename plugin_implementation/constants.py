@@ -39,7 +39,10 @@ DOCUMENTATION_EXTENSIONS = {
     # Web / data interchange
     '.html': 'html',
     '.htm': 'html',
+    '.ht': 'html',
     '.xml': 'xml',
+    '.pcf': 'xml',
+    '.gwp': 'xml',
     '.json': 'json',
     '.yaml': 'yaml',
     '.yml': 'yaml',
@@ -50,19 +53,29 @@ DOCUMENTATION_EXTENSIONS = {
     '.conf': 'config',
     '.properties': 'config',
     '.env': 'config',
+    '.mod': 'config',
+    '.en': 'config',
+    '.gwrules': 'config',
+    '.descriptor': 'config',
     # Build scripts / build configs
     '.gradle': 'build_config',
     '.kts': 'build_config',
     # Schema / IDL files
     '.wsdl': 'schema',
     '.xsd': 'schema',
+    '.xsdi': 'schema',
+    '.wsc': 'schema',
     '.proto': 'schema',
-    # Infrastructure as Code
-    '.tf': 'infrastructure',
-    '.tfvars': 'infrastructure',
-    '.hcl': 'infrastructure',
-    # Module definition files
-    '.mod': 'config',
+    '.gql': 'schema',
+    '.graphql': 'schema',
+    '.eti': 'schema',
+    '.etx': 'schema',
+    '.eix': 'schema',
+    '.tti': 'schema',
+    '.ttx': 'schema',
+    '.tix': 'schema',
+    '.dti': 'schema',
+    '.gx': 'schema',
     # Shell / batch scripts (indexed as text, no tree-sitter)
     '.sh': 'script',
     '.bash': 'script',
@@ -70,6 +83,10 @@ DOCUMENTATION_EXTENSIONS = {
     '.cmd': 'script',
     '.ps1': 'script',
     '.psm1': 'script',
+    # Infrastructure as Code
+    '.tf': 'infrastructure',
+    '.tfvars': 'infrastructure',
+    '.hcl': 'infrastructure',
 }
 
 # Flat frozenset of documentation extensions for quick membership checks
@@ -257,14 +274,22 @@ SUPPORTING_CODE_SYMBOLS = frozenset({
 DOC_CLUSTER_SYMBOLS = frozenset({
     # Per-file blob doc nodes (one per source file unless chunked)
     'markdown_document',
+    'restructuredtext_document',
+    'asciidoc_document',
     'plaintext_document',
+    'document_document',
+    'pdf_document',
+    'xml_document',
     'yaml_document',
     'json_document',
+    'toml_document',
     'config_document',
+    'build_config_document',
     'infrastructure_document',
     'script_document',
     'html_document',
     'schema_document',
+    'text_document',
     # Markdown header-split sections — the dominant type after Phase A's
     # always-split-by-header chunker (graph_builder._chunk_markdown_content
     # emits section_type='markdown_section', which becomes symbol_type on
@@ -296,14 +321,22 @@ SYMBOL_TYPE_PRIORITY = {
     # Doc symbols — must cover every DOC_CLUSTER_SYMBOLS member.
     'markdown_document': 1,
     'markdown_section': 1,
+    'restructuredtext_document': 1,
+    'asciidoc_document': 1,
     'plaintext_document': 1,
+    'document_document': 1,
+    'pdf_document': 1,
+    'xml_document': 1,
     'yaml_document': 1,
     'json_document': 1,
+    'toml_document': 1,
     'config_document': 1,
+    'build_config_document': 1,
     'infrastructure_document': 1,
     'script_document': 1,
     'html_document': 1,
     'schema_document': 1,
+    'text_document': 1,
     'text_chunk': 1,
     'module_doc': 1, 'file_doc': 1,
 }
@@ -553,8 +586,11 @@ COVERAGE_IGNORE_DIRS = frozenset({
 # NOTE: Do NOT add '**/.*' — it blocks whitelisted directories like
 # .github and known dot-files such as .editorconfig / .gitignore.
 DEFAULT_EXCLUDE_PATTERNS = (
-    # Dependency / build directories
+    # Dependency / build / generated code directories
     '**/node_modules/**', '**/build/**', '**/dist/**', '**/target/**',
+    '**/generated/**', '**/generated_classes/**', '**/deploy/**',
+    '**/webresources/**', '**/plugins/Gosu/idea-gclasses/**',
+    '**/config/phone/data/**', '**/config/solr/**',
     # VCS internals
     '**/.git/**', '**/.svn/**', '**/.hg/**',
     # Python caches

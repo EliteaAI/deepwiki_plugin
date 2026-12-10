@@ -43,11 +43,7 @@ CLASS_LIKE_TYPES = frozenset({
     'class', 'interface', 'struct', 'enum', 'trait',
 })
 
-EXPANSION_WORTHY_TYPES = frozenset({
-    'class', 'interface', 'struct', 'enum', 'trait',
-    'function', 'constant', 'type_alias', 'macro',
-    'module_doc', 'file_doc',
-})
+from ..constants import EXPANSION_SYMBOL_TYPES as EXPANSION_WORTHY_TYPES
 
 
 # ═════════════════════════════════════════════════════════════════════════════
