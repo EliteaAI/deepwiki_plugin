@@ -30,6 +30,7 @@ from .hybrid_fusion import (
     fuse_search_results,
     HYBRID_FUSION_ENABLED,
 )
+from ..kv_catalog import create_kv_lookup_tool
 
 logger = logging.getLogger(__name__)
 
@@ -512,6 +513,20 @@ def create_codebase_tools(
                 except Exception as exc:
                     logger.debug("[RESEARCH_TOOLS] Could not create storage query service: %s", exc)
     
+    _kv_db_path = unified_db_path or getattr(getattr(retriever_stack, 'db', None), 'db_path', None)
+
+    def _get_ro_kv_db():
+        if _kv_db_path:
+            opened = _open_unified_db_readonly(str(_kv_db_path))
+            if opened is not None:
+                return opened, True
+        mem_db = getattr(retriever_stack, 'db', None)
+        if mem_db is not None and getattr(mem_db, 'conn', None) is not None:
+            return mem_db, False
+        return None, False
+
+    lookup_kv_entry = create_kv_lookup_tool(_get_ro_kv_db, emit=emit)
+
     # Get embeddings from retriever_stack for reranking
     embeddings = None
     if retriever_stack and hasattr(retriever_stack, 'vectorstore_manager'):
@@ -1719,6 +1734,7 @@ def create_codebase_tools(
             get_code,
             search_docs,
             query_graph,
+            lookup_kv_entry,
             think,
         ]
     else:

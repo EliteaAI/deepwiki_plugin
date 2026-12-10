@@ -34,8 +34,12 @@ _BACKTICK_REF_RE = re.compile(r"`([A-Za-z_]\w+(?:\.\w+)*)`")
 
 def _is_doc_node(G: nx.MultiDiGraph, node_id: str) -> bool:
     data = G.nodes.get(node_id, {}) or {}
+    if data.get("is_doc") == 1:
+        return True
     sym_type = (data.get("symbol_type") or "").lower()
-    if sym_type in {"file_doc", "module_doc", "doc"}:
+    if sym_type in {"file_doc", "module_doc", "doc"} or sym_type.endswith(
+        ("_document", "_section", "_chunk")
+    ):
         return True
     rel_path = (data.get("rel_path") or "").lower()
     if not rel_path:

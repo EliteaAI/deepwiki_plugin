@@ -41,11 +41,7 @@ CLASS_LIKE_TYPES: FrozenSet[str] = frozenset({
     'class', 'interface', 'struct', 'enum', 'trait',
 })
 
-EXPANSION_WORTHY_TYPES: FrozenSet[str] = frozenset({
-    'class', 'interface', 'struct', 'enum', 'trait',
-    'function', 'constant', 'type_alias', 'macro',
-    'module_doc', 'file_doc',
-})
+from ..constants import EXPANSION_SYMBOL_TYPES as EXPANSION_WORTHY_TYPES
 
 # ---------------------------------------------------------------------------
 # Priority configuration — budget per relationship type per symbol.
