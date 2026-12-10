@@ -29,6 +29,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 import networkx as nx
 
+from ..constants import SYNTHETIC_EDGE_CLASSES
 from .graph_query_builder import EDGE_TYPE_ALIASES
 
 logger = logging.getLogger(__name__)
@@ -257,6 +258,18 @@ class GraphQueryService:
                         return nid
             except Exception as exc:
                 logger.debug(f"FTS5 fallback failed for {name!r}: {exc}")
+
+        # Strategy 7: Direct NX node/attribute scan when in-memory indexes weren't pre-built
+        if self.graph is not None:
+            if name in self.graph:
+                return name
+            name_low = name.lower()
+            matches = [
+                nid for nid, data in self.graph.nodes(data=True)
+                if (data.get('symbol_name') or data.get('name') or '').lower() == name_low
+            ]
+            if matches:
+                return self._select_best(matches, file_path, language)
 
         return None
 
@@ -519,6 +532,10 @@ class GraphQueryService:
                 if len(results) >= max_results:
                     break
 
+                edge_class = str(edata.get('edge_class', '') or '').lower()
+                if edge_class in SYNTHETIC_EDGE_CLASSES:
+                    continue
+
                 rel_type = str(edata.get('relationship_type', '') or edata.get('type', ''))
                 edge_key = (src, tgt, rel_type)
                 existing = seen_edges.get(edge_key)
@@ -634,6 +651,48 @@ class GraphQueryService:
 
         # Determine fetch size — generous to allow post-filtering headroom
         fetch_k = jql.limit * 5
+
+        has_base_clause = bool(
+            name_value or text_value or layer or path_prefix or symbol_types
+        )
+        if not has_base_clause and jql.related_value:
+            # Let _filter_related materialize reachable symbols directly.
+            return []
+
+        if getattr(jql, 'is_or', False) and has_base_clause:
+            union_map: Dict[str, SymbolResult] = {}
+            for clause in getattr(jql, 'index_clauses', ()):
+                c_field = clause.field
+                c_val = str(clause.value)
+                if c_field == 'text':
+                    for r in self._search_fts5(c_val, k=fetch_k):
+                        union_map.setdefault(r.node_id, r)
+                elif c_field == 'name':
+                    for r in self._jql_name_search(c_val, fetch_k):
+                        union_map.setdefault(r.node_id, r)
+                elif c_field == 'layer':
+                    for r in (
+                        self._jql_layer_search(c_val.lower(), fetch_k)
+                        if (self.fts and self.fts.is_open)
+                        else self._jql_full_scan(fetch_k, layer=c_val.lower())
+                    ):
+                        union_map.setdefault(r.node_id, r)
+                elif c_field == 'file':
+                    for r in (
+                        self._jql_path_search(c_val, fetch_k)
+                        if (self.fts and self.fts.is_open)
+                        else self._jql_full_scan(fetch_k, path_prefix=c_val)
+                    ):
+                        union_map.setdefault(r.node_id, r)
+                elif c_field == 'type':
+                    stypes = frozenset({c_val.lower()})
+                    for r in (
+                        self._jql_type_search(stypes, fetch_k)
+                        if (self.fts and self.fts.is_open)
+                        else self._jql_full_scan(fetch_k, symbol_types=stypes)
+                    ):
+                        union_map.setdefault(r.node_id, r)
+            return list(union_map.values())
 
         # --- Route 1: Name-based resolution (most specific) ---
         if name_value and not text_value:
@@ -960,6 +1019,8 @@ class GraphQueryService:
             logger.debug(f"Could not resolve related symbol: {related_name!r}")
             return []
 
+        allowed_types = self._normalise_edge_types(edge_types) if edge_types else None
+
         # BFS to collect reachable node IDs
         reachable: Set[str] = set()
         frontier: List[Tuple[str, int]] = [(anchor_id, 0)]
@@ -981,9 +1042,12 @@ class GraphQueryService:
                         edges.append((pred, edict))
 
             for next_node, edict in edges:
-                if edge_types:
+                edge_class = str(edict.get('edge_class', '') or '').lower()
+                if edge_class in SYNTHETIC_EDGE_CLASSES:
+                    continue
+                if allowed_types is not None:
                     rel_type = self._edge_rel_type(edict)
-                    if rel_type not in edge_types:
+                    if rel_type not in allowed_types:
                         continue
                 reachable.add(next_node)
                 if next_node not in visited:

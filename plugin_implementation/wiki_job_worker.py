@@ -435,6 +435,21 @@ def run_wiki_generation(input_data: Dict[str, Any]) -> Dict[str, Any]:
                 if isinstance(udb_key, str):
                     manifest["unified_db_key"] = udb_key
                     manifest["unified_db_files"] = [f"{udb_key}.wiki.db"]
+                    try:
+                        from plugin_implementation.wiki_pages_indexer import (
+                            index_wiki_pages_into_db,
+                        )
+
+                        udb_file_path = os.path.join(cache_dir, f"{udb_key}.wiki.db")
+                        indexed_pages = index_wiki_pages_into_db(
+                            udb_file_path,
+                            result.get("artifacts") or [],
+                            wiki_id=wiki_id,
+                        )
+                        if indexed_pages:
+                            log.info("Indexed %d wiki pages into %s.wiki.db", indexed_pages, udb_key)
+                    except Exception as wp_err:
+                        log.warning("Failed to index wiki pages into .wiki.db: %s", wp_err)
 
                 # Store the hashed analysis cache key so manifest_index_files()
                 # can resolve the actual filename ({md5}_analysis.json).

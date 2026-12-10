@@ -14,16 +14,23 @@ Note: File reading is handled by FilesystemMiddleware's read_file tool,
 which reads actual files from the cloned repository.
 """
 
+from collections import deque
 import logging
 import os
 import re
+from fnmatch import fnmatch
 from typing import List, Optional, Any, Callable, Dict
 from datetime import datetime
 
 from langchain_core.tools import tool
 from langchain_core.documents import Document
 
-from ..constants import DOC_SYMBOL_TYPES, ARCHITECTURAL_SYMBOLS, CODE_SYMBOL_TYPES
+from ..constants import (
+    DOC_SYMBOL_TYPES,
+    ARCHITECTURAL_SYMBOLS,
+    CODE_SYMBOL_TYPES,
+    SYNTHETIC_EDGE_CLASSES,
+)
 from ..budget_errors import raise_if_budget_exceeded
 from ..code_graph.graph_query_service import GraphQueryService
 from .hybrid_fusion import (
@@ -225,113 +232,228 @@ def _search_unified_db_fts(db_path: str, query: str, k: int = 10) -> List[Docume
             pass
 
 
-def _get_unified_db_relationships(db_path: str, symbol_name: str,
-                                  max_depth: int = 2) -> Optional[str]:
-    """Look up symbol relationships via SQL against unified DB edges table.
+def _cap_tool_output(text: str, max_chars: int = 12_000, hint: str = "") -> str:
+    """Clamp tool response length to a safe character budget."""
+    if not text or len(text) <= max_chars:
+        return text
+    clipped = text[:max_chars].rstrip()
+    suffix = f"\n\n... [output truncated at {max_chars} chars]"
+    if hint:
+        suffix += f" {hint}"
+    return clipped + suffix
 
+
+def _slice_lines(
+    content: str,
+    offset: int = 0,
+    limit: int = 200,
+    max_lines: int = 200,
+) -> tuple[list[str], int, int, int, bool]:
+    """Slice ``content`` into `[start_idx : end_idx]` returning line metadata."""
+    lines = (content or "").split("\n")
+    total = len(lines)
+    raw_limit = limit if limit != 200 else max_lines
+    eff_limit = max(1, min(int(raw_limit or 200), 400))
+    eff_offset = max(0, int(offset or 0))
+    if eff_offset >= total:
+        return [], total, eff_offset, eff_offset, False
+    sliced = lines[eff_offset : eff_offset + eff_limit]
+    end_idx = eff_offset + len(sliced)
+    truncated = end_idx < total
+    return sliced, total, eff_offset + 1, end_idx, truncated
+
+
+def _get_unified_db_relationships(
+    db_or_path: Any,
+    symbol_name: str,
+    max_depth: int = 2,
+    direction: str = "both",
+) -> Optional[str]:
+    """Look up non-synthetic symbol relationships via BFS against unified DB edges table.
+
+    Accepts either an open ``UnifiedWikiDB`` instance or a file path string.
     Returns a formatted Markdown string, or None if the DB is unavailable.
     """
-    db = _open_unified_db_readonly(db_path)
+    owns_db = isinstance(db_or_path, str)
+    db = _open_unified_db_readonly(db_or_path) if owns_db else db_or_path
     if db is None:
         return None
     try:
         conn = db.conn
 
-        # Resolve symbol to node_id (best match)
         rows = conn.execute(
             "SELECT node_id, symbol_name, symbol_type FROM repo_nodes "
             "WHERE LOWER(symbol_name) = LOWER(?) LIMIT 5",
             (symbol_name,),
         ).fetchall()
         if not rows:
-            # Fallback: LIKE search
             rows = conn.execute(
                 "SELECT node_id, symbol_name, symbol_type FROM repo_nodes "
                 "WHERE LOWER(symbol_name) LIKE ? LIMIT 5",
-                (f'%{symbol_name.lower()}%',),
+                (f"%{symbol_name.lower()}%",),
             ).fetchall()
         if not rows:
             return f"Symbol '{symbol_name}' not found in unified DB."
 
-        target_id = rows[0][0]
-        target_name = rows[0][1]
+        root_id = rows[0][0]
+        root_name = rows[0][1]
 
-        # Outgoing edges
-        outgoing = conn.execute(
-            "SELECT e.target_id, e.rel_type, n.symbol_name, n.symbol_type "
-            "FROM repo_edges e "
-            "JOIN repo_nodes n ON n.node_id = e.target_id "
-            "WHERE e.source_id = ? "
-            "LIMIT 50",
-            (target_id,),
-        ).fetchall()
+        depth_cap = max(1, min(int(max_depth or 2), 3))
+        dir_norm = (direction or "both").lower()
+        synth = sorted(SYNTHETIC_EDGE_CLASSES)
+        synth_ph = ",".join("?" * len(synth))
+        synth_clause = f"AND COALESCE(e.edge_class, 'structural') NOT IN ({synth_ph})"
 
-        # Incoming edges
-        incoming = conn.execute(
-            "SELECT e.source_id, e.rel_type, n.symbol_name, n.symbol_type "
-            "FROM repo_edges e "
-            "JOIN repo_nodes n ON n.node_id = e.source_id "
-            "WHERE e.target_id = ? "
-            "LIMIT 50",
-            (target_id,),
-        ).fetchall()
+        visited = {root_id}
+        frontier: deque[tuple[str, int]] = deque([(root_id, 0)])
+        seen_edges: set[tuple[str, str, str]] = set()
+        outgoing: list[tuple[str, str, str, str, int]] = []
+        incoming: list[tuple[str, str, str, str, int]] = []
+
+        while frontier and (len(outgoing) + len(incoming)) < 80:
+            current, depth = frontier.popleft()
+            if depth >= depth_cap:
+                continue
+
+            if dir_norm in ("both", "outgoing", "out"):
+                out_rows = conn.execute(
+                    f"SELECT e.target_id, e.rel_type, n.symbol_name, n.symbol_type "
+                    f"FROM repo_edges e "
+                    f"JOIN repo_nodes n ON n.node_id = e.target_id "
+                    f"WHERE e.source_id = ? {synth_clause} LIMIT 50",
+                    [current] + synth,
+                ).fetchall()
+                for tid, rel_type, sym_name, sym_type in out_rows:
+                    key = (current, tid, str(rel_type))
+                    if key in seen_edges:
+                        continue
+                    seen_edges.add(key)
+                    outgoing.append((current, tid, str(rel_type), f"{sym_name}` ({sym_type})", depth + 1))
+                    if tid not in visited:
+                        visited.add(tid)
+                        frontier.append((tid, depth + 1))
+
+            if dir_norm in ("both", "incoming", "in"):
+                in_rows = conn.execute(
+                    f"SELECT e.source_id, e.rel_type, n.symbol_name, n.symbol_type "
+                    f"FROM repo_edges e "
+                    f"JOIN repo_nodes n ON n.node_id = e.source_id "
+                    f"WHERE e.target_id = ? {synth_clause} LIMIT 50",
+                    [current] + synth,
+                ).fetchall()
+                for sid, rel_type, sym_name, sym_type in in_rows:
+                    key = (sid, current, str(rel_type))
+                    if key in seen_edges:
+                        continue
+                    seen_edges.add(key)
+                    incoming.append((sid, current, str(rel_type), f"{sym_name}` ({sym_type})", depth + 1))
+                    if sid not in visited:
+                        visited.add(sid)
+                        frontier.append((sid, depth + 1))
 
         lines = [
-            f"# Relationships for `{target_name}`\n",
-            f"**Matched Node:** `{target_id}`",
+            f"# Relationships for `{root_name}`\n",
+            f"**Matched Node:** `{root_id}`",
             f"**Outgoing:** {len(outgoing)}, **Incoming:** {len(incoming)}\n",
         ]
 
         if len(rows) > 1:
-            others = ', '.join(f'`{r[1]}`' for r in rows[1:])
+            others = ", ".join(f"`{r[1]}`" for r in rows[1:])
             lines.append(f"**Other Matches:** {others}\n")
 
         if outgoing:
             lines.append("\n## Outgoing Relationships")
-            for _tid, rel_type, sym_name, sym_type in outgoing:
-                lines.append(f"- `{target_name}` → `{sym_name}` ({sym_type}) [{rel_type}]")
+            for src_id, _tid, rel_type, target_desc, hop in outgoing[:40]:
+                hop_str = f" (hop {hop})" if hop > 1 else ""
+                src_label = root_name if src_id == root_id else src_id.split("::")[-1]
+                lines.append(f"- `{src_label}` → `{target_desc} [{rel_type}]{hop_str}")
 
         if incoming:
             lines.append("\n## Incoming Relationships")
-            for _sid, rel_type, sym_name, sym_type in incoming:
-                lines.append(f"- `{sym_name}` ({sym_type}) → `{target_name}` [{rel_type}]")
+            for _sid, tgt_id, rel_type, src_desc, hop in incoming[:40]:
+                hop_str = f" (hop {hop})" if hop > 1 else ""
+                tgt_label = root_name if tgt_id == root_id else tgt_id.split("::")[-1]
+                lines.append(f"- `{src_desc} → `{tgt_label}` [{rel_type}]{hop_str}")
 
-        return '\n'.join(lines)
+        return _cap_tool_output("\n".join(lines), 12_000)
     except Exception as exc:
         logger.warning("[RESEARCH_TOOLS] Unified DB relationship query failed: %s", exc)
         return None
     finally:
-        try:
-            db.close()
-        except Exception:
-            pass
+        if owns_db:
+            try:
+                db.close()
+            except Exception:
+                pass
 
 
-def _get_code_from_unified_db(db_path: str, symbol_name: str, max_lines: int = 200) -> Optional[str]:
-    """Retrieve source code for a symbol from the unified .wiki.db.
-
-    Returns a formatted Markdown code block, or None on failure.
-    """
-    db = _open_unified_db_readonly(db_path)
+def _get_code_from_unified_db(
+    db_or_path: Any,
+    symbol_name: str = "",
+    *,
+    file_path: str = "",
+    offset: int = 0,
+    limit: int = 200,
+    max_lines: int = 200,
+) -> Optional[str]:
+    """Retrieve source code for a symbol or file from unified .wiki.db with line pagination."""
+    owns_db = isinstance(db_or_path, str)
+    db = _open_unified_db_readonly(db_or_path) if owns_db else db_or_path
     if db is None:
         return None
     try:
         conn = db.conn
+        norm_fp = (file_path or "").strip().replace("\\", "/").lstrip("/")
 
-        # Resolve symbol to node row (exact match first, then LIKE)
-        row = conn.execute(
-            "SELECT node_id, symbol_name, symbol_type, rel_path, "
-            "       start_line, end_line, source_text, docstring, signature "
-            "FROM repo_nodes WHERE LOWER(symbol_name) = LOWER(?) LIMIT 1",
-            (symbol_name,),
-        ).fetchone()
+        if norm_fp and not symbol_name:
+            nodes = db.get_file_nodes(norm_fp)
+            if not nodes:
+                return f"File '{file_path}' not found in indexed repository."
+            combined_parts: list[str] = []
+            shown_path = nodes[0].get("rel_path") or norm_fp
+            for node in nodes:
+                txt = node.get("source_text") or node.get("docstring") or node.get("signature") or ""
+                if str(txt).strip():
+                    combined_parts.append(str(txt).rstrip())
+            combined = "\n\n".join(combined_parts)
+            if not combined.strip():
+                return f"File `{shown_path}` has no indexed source text."
+            sliced, total, s_line, e_line, truncated = _slice_lines(
+                combined, offset=offset, limit=limit, max_lines=max_lines
+            )
+            header = f"### File: `{shown_path}` (lines {s_line}-{e_line} of {total})\n"
+            suffix = (
+                f"\n... (truncated; pass offset={e_line} limit={len(sliced)} to continue)"
+                if truncated
+                else ""
+            )
+            return _cap_tool_output(f"{header}\n```\n" + "\n".join(sliced) + f"\n```{suffix}", 24_000)
+
+        row = None
+        if norm_fp and symbol_name:
+            row = conn.execute(
+                "SELECT node_id, symbol_name, symbol_type, rel_path, "
+                "       start_line, end_line, source_text, docstring, signature "
+                "FROM repo_nodes WHERE LOWER(symbol_name) = LOWER(?) "
+                "  AND (rel_path = ? OR rel_path GLOB ?) "
+                "ORDER BY length(rel_path) ASC LIMIT 1",
+                (symbol_name, norm_fp, f"*{norm_fp}"),
+            ).fetchone()
+
+        if row is None:
+            row = conn.execute(
+                "SELECT node_id, symbol_name, symbol_type, rel_path, "
+                "       start_line, end_line, source_text, docstring, signature "
+                "FROM repo_nodes WHERE LOWER(symbol_name) = LOWER(?) LIMIT 1",
+                (symbol_name,),
+            ).fetchone()
         if not row:
             row = conn.execute(
                 "SELECT node_id, symbol_name, symbol_type, rel_path, "
                 "       start_line, end_line, source_text, docstring, signature "
                 "FROM repo_nodes WHERE LOWER(symbol_name) LIKE ? "
                 "ORDER BY length(symbol_name) LIMIT 1",
-                (f'%{symbol_name.lower()}%',),
+                (f"%{symbol_name.lower()}%",),
             ).fetchone()
         if not row:
             return None
@@ -339,7 +461,7 @@ def _get_code_from_unified_db(db_path: str, symbol_name: str, max_lines: int = 2
         (_nid, sym_name, sym_type, rel_path,
          start_line, end_line, source_text, docstring, signature) = row
 
-        content = source_text or docstring or ''
+        content = source_text or docstring or ""
         if not content.strip():
             if signature:
                 content = signature
@@ -347,28 +469,30 @@ def _get_code_from_unified_db(db_path: str, symbol_name: str, max_lines: int = 2
                 return (
                     f"### `{sym_name}` ({sym_type}) — {rel_path}\n\n"
                     f"Source code not stored for this symbol.\n"
-                    f"Tip: use search_docs for documentation context."
+                    f"Tip: use search_docs or grep_indexed_code for context."
                 )
 
-        lines = content.split('\n')
-        truncated = False
-        if len(lines) > max_lines:
-            lines = lines[:max_lines]
-            truncated = True
-
-        loc = f":{start_line}-{end_line}" if start_line else ''
-        header = f"### `{sym_name}` ({sym_type}) — {rel_path}{loc}\n"
-        code_block = '\n'.join(lines)
-        suffix = f'\n... (truncated at {max_lines} lines)' if truncated else ''
-        return f"{header}\n```\n{code_block}\n```{suffix}"
+        sliced, total, s_idx, e_idx, truncated = _slice_lines(
+            content, offset=offset, limit=limit, max_lines=max_lines
+        )
+        loc = f":{start_line}-{end_line}" if start_line else ""
+        header = f"### `{sym_name}` ({sym_type}) — {rel_path}{loc} [showing lines {s_idx}-{e_idx} of {total}]\n"
+        code_block = "\n".join(sliced)
+        suffix = (
+            f"\n... (truncated; pass offset={e_idx} to read more)"
+            if truncated
+            else ""
+        )
+        return _cap_tool_output(f"{header}\n```\n{code_block}\n```{suffix}", 24_000)
     except Exception as exc:
         logger.warning("[RESEARCH_TOOLS] Unified DB get_code failed: %s", exc)
         return None
     finally:
-        try:
-            db.close()
-        except Exception:
-            pass
+        if owns_db:
+            try:
+                db.close()
+            except Exception:
+                pass
 
 
 def _find_graph_node(code_graph: Any, symbol_name: str, rel_path: str = '') -> Optional[str]:
@@ -460,6 +584,7 @@ def create_codebase_tools(
     graph_text_index: Any = None,  # GraphTextIndex (FTS5)
     unified_db_path: Optional[str] = None,  # Path to .wiki.db (Phase 6)
     query_service: Any = None,  # Pre-built GraphQueryService/StorageQueryService
+    progressive: Optional[bool] = None,
 ) -> List:
     """
     Create custom tools for deep research.
@@ -499,8 +624,21 @@ def create_codebase_tools(
         _udb_path = getattr(getattr(retriever_stack, 'db', None), 'db_path', None)
         if _udb_path:
             _udb_path = str(_udb_path)
+    _active_udb = getattr(query_service, 'storage', None) or getattr(retriever_stack, 'db', None)
+    if _udb_path is None and _active_udb is not None:
+        _udb_path = getattr(_active_udb, 'db_path', None)
+        if _udb_path:
+            _udb_path = str(_udb_path)
     # Only use DB fallback when there's genuinely no NX graph
-    _use_db_fallback = bool(_udb_path and code_graph is None)
+    _use_db_fallback = bool((_active_udb is not None or _udb_path) and code_graph is None)
+
+    def _get_ro_db():
+        """Return ``(db, should_close)`` reusing the active DB when available."""
+        if _active_udb is not None:
+            return _active_udb, False
+        if _udb_path:
+            return _open_unified_db_readonly(_udb_path), True
+        return None, False
     if _use_db_fallback:
         logger.info("[RESEARCH_TOOLS] Unified DB fallback enabled: %s", _udb_path)
         if query_service is None:
@@ -1217,7 +1355,7 @@ def create_codebase_tools(
                     f'{i+1}. `{r["name"]}` ({r["kind"]}{layer_str}) '
                     f'in {r["file"]} [{r["refs"]} refs]{doc_str}'
                 )
-            return '\n'.join(lines)
+            return _cap_tool_output('\n'.join(lines), 12_000)
 
         except Exception as e:
             logger.error(f"search_symbols failed: {e}", exc_info=True)
@@ -1370,7 +1508,10 @@ def create_codebase_tools(
         if not query_service:
             if _use_db_fallback:
                 result = _get_unified_db_relationships(
-                    _udb_path, symbol_name, max_depth=max_depth,
+                    _active_udb if _active_udb is not None else _udb_path,
+                    symbol_name,
+                    max_depth=max_depth,
+                    direction=direction,
                 )
                 if result:
                     emit({
@@ -1449,34 +1590,51 @@ def create_codebase_tools(
                     lines.append('')
                     lines.append(orphan_hits)
 
-            return '\n'.join(lines)
+            return _cap_tool_output('\n'.join(lines), 12_000)
 
         except Exception as e:
             logger.error(f"get_relationships failed: {e}", exc_info=True)
             return f"Relationship analysis failed: {str(e)}"
 
     @tool(parse_docstring=True)
-    def get_code(symbol_name: str, max_lines: int = 200) -> str:
-        """Retrieve full source code for a specific symbol. Use sparingly — read only what you need.
+    def get_code(
+        symbol_name: str = '',
+        file_path: str = '',
+        offset: int = 0,
+        limit: int = 200,
+        max_lines: int = 200,
+    ) -> str:
+        """Retrieve source code for a symbol or file path with optional line slicing.
 
-        Call search_symbols first to discover symbols, then get_code for the 3-5 most
-        relevant ones.
+        Call search_symbols, grep_indexed_code, or get_relationships_tool first,
+        then read only the specific symbols or files you need.
 
         Args:
-            symbol_name: Exact symbol name from search_symbols results
-            max_lines: Maximum lines of source to return (default 200)
+            symbol_name: Exact symbol name from search results (optional if file_path is given)
+            file_path: Optional file path to disambiguate a symbol or read the file directly
+            offset: 0-based starting line offset within the symbol/file (default 0)
+            limit: Maximum number of lines to return (default 200, max 400)
+            max_lines: Legacy alias for limit (default 200)
         """
         emit({
             "type": "tool_start",
             "tool": "get_code",
-            "input": symbol_name,
+            "input": symbol_name or file_path,
             "timestamp": datetime.now().isoformat()
         })
+
+        if not symbol_name and not file_path:
+            return "Provide at least symbol_name or file_path."
 
         if code_graph is None:
             if _use_db_fallback:
                 result = _get_code_from_unified_db(
-                    _udb_path, symbol_name, max_lines=max_lines,
+                    _active_udb if _active_udb is not None else _udb_path,
+                    symbol_name=symbol_name,
+                    file_path=file_path,
+                    offset=offset,
+                    limit=limit,
+                    max_lines=max_lines,
                 )
                 if result:
                     emit({
@@ -1489,11 +1647,44 @@ def create_codebase_tools(
             return "Code graph not available"
 
         try:
+            if file_path and not symbol_name:
+                norm_fp = file_path.strip().replace('\\', '/').lstrip('/')
+                matched_nodes = []
+                for nid, ndata in code_graph.nodes(data=True):
+                    rp = (ndata.get('rel_path') or ndata.get('file_path') or '').replace('\\', '/')
+                    if rp == norm_fp or rp.endswith('/' + norm_fp):
+                        matched_nodes.append((int(ndata.get('start_line') or 0), nid, ndata))
+                if not matched_nodes:
+                    return f"File '{file_path}' not found in code graph."
+                matched_nodes.sort(key=lambda item: (item[0], item[1]))
+                parts = []
+                shown_rp = matched_nodes[0][2].get('rel_path') or norm_fp
+                for _sl, _nid, ndata in matched_nodes:
+                    sym_obj = ndata.get('symbol')
+                    txt = (
+                        getattr(sym_obj, 'source_text', None)
+                        or ndata.get('content')
+                        or ndata.get('source_text')
+                        or ndata.get('docstring')
+                        or ''
+                    )
+                    if str(txt).strip():
+                        parts.append(str(txt).rstrip())
+                combined = '\n\n'.join(parts)
+                if not combined.strip():
+                    return f"File `{shown_rp}` has no indexed source text."
+                sliced, total, s_idx, e_idx, truncated = _slice_lines(
+                    combined, offset=offset, limit=limit, max_lines=max_lines
+                )
+                header = f"### File: `{shown_rp}` (lines {s_idx}-{e_idx} of {total})\n"
+                suffix = f"\n... (truncated; pass offset={e_idx} to read more)" if truncated else ''
+                return _cap_tool_output(f"{header}\n```\n" + '\n'.join(sliced) + f"\n```{suffix}", 24_000)
+
             node_id = None
             if query_service:
-                node_id = query_service.resolve_symbol(symbol_name)
+                node_id = query_service.resolve_symbol(symbol_name, file_path=file_path)
             if not node_id:
-                node_id = _find_graph_node(code_graph, symbol_name)
+                node_id = _find_graph_node(code_graph, symbol_name, rel_path=file_path)
             if not node_id:
                 return f"Symbol '{symbol_name}' not found. Check the exact name from search_symbols."
 
@@ -1501,7 +1692,6 @@ def create_codebase_tools(
             if not data:
                 return f"No data for node '{node_id}'"
 
-            # Try multiple content sources (match FTS index build logic)
             symbol_obj = data.get('symbol')
             if symbol_obj and hasattr(symbol_obj, 'source_text') and symbol_obj.source_text:
                 content = symbol_obj.source_text
@@ -1519,7 +1709,6 @@ def create_codebase_tools(
             start_line = data.get('start_line', '')
             end_line = data.get('end_line', '')
 
-            # Fallback: try FTS5 index for stored content when graph node is empty
             if not content and graph_text_index is not None:
                 try:
                     if hasattr(graph_text_index, 'get_by_node_id'):
@@ -1527,14 +1716,7 @@ def create_codebase_tools(
                         if fts_row:
                             content = fts_row.get('content') or fts_row.get('docstring') or ''
                 except Exception:
-                    pass  # Best-effort fallback
-
-            # Truncate to max_lines
-            lines = content.split('\n')
-            truncated = False
-            if len(lines) > max_lines:
-                lines = lines[:max_lines]
-                truncated = True
+                    pass
 
             emit({
                 "type": "tool_end",
@@ -1548,30 +1730,35 @@ def create_codebase_tools(
                     f"### `{sym_name}` ({sym_type}) — {rel_path}\n\n"
                     f"Source code not available for this symbol "
                     f"(graph was built without code bodies).\n"
-                    f"Tip: use get_relationships to explore connections, "
+                    f"Tip: use get_relationships_tool to explore connections, "
                     f"or search_docs for documentation."
                 )
 
-            header = f"### `{sym_name}` ({sym_type}) — {rel_path}:{start_line}-{end_line}\n"
-            code_block = '\n'.join(lines)
-            suffix = f'\n... (truncated at {max_lines} lines)' if truncated else ''
+            sliced, total, s_idx, e_idx, truncated = _slice_lines(
+                content, offset=offset, limit=limit, max_lines=max_lines
+            )
+            loc = f":{start_line}-{end_line}" if start_line else ''
+            range_note = f" [lines {s_idx}-{e_idx} of {total}]" if (offset or truncated) else ''
+            header = f"### `{sym_name}` ({sym_type}) — {rel_path}{loc}{range_note}\n"
+            code_block = '\n'.join(sliced)
+            suffix = f"\n... (truncated at line {e_idx} of {total}; pass offset={e_idx} to continue)" if truncated else ''
 
-            return f"{header}\n```\n{code_block}\n```{suffix}"
+            return _cap_tool_output(f"{header}\n```\n{code_block}\n```{suffix}", 24_000)
 
         except Exception as e:
             logger.error(f"get_code failed: {e}", exc_info=True)
             return f"Code retrieval failed: {str(e)}"
 
     @tool(parse_docstring=True)
-    def search_docs(query: str, k: int = 5) -> str:
-        """Search documentation (README, guides, comments) — NOT code symbols.
+    def search_docs(query: str, k: int = 8) -> str:
+        """Search documentation, README, guides, schemas, and config files directly.
 
-        Use this when the question is about project documentation, configuration,
-        or high-level architecture described in markdown/text files.
+        Use this when the question involves project documentation, architecture guides,
+        XML/YAML/JSON/properties configuration, or schemas.
 
         Args:
-            query: Search query for documentation content
-            k: Maximum number of document chunks to return (default 5)
+            query: Search query for documentation or configuration content
+            k: Maximum number of document chunks to return (default 8)
         """
         emit({
             "type": "tool_start",
@@ -1581,29 +1768,65 @@ def create_codebase_tools(
         })
 
         try:
-            docs = []
-            if retriever_stack:
+            cap = max(1, min(int(k or 8), 20))
+            docs: List[Document] = []
+
+            db, should_close = _get_ro_db()
+            if db is not None and hasattr(db, 'search_hybrid'):
                 try:
-                    initial_k = min(k * 3, 15)
-                    vs_docs = retriever_stack.search_repository(
-                        query=query, k=initial_k, apply_expansion=False
+                    embed_fn = getattr(retriever_stack, '_embed', None)
+                    query_vec = embed_fn(query) if callable(embed_fn) else None
+                    rows = db.search_hybrid(
+                        query=query,
+                        embedding=query_vec,
+                        limit=cap,
+                        fts_k=max(cap * 2, 16),
+                        vec_k=max(cap * 2, 16),
+                        is_doc=True,
+                        allow_or_fallback=True,
                     )
-                    if EMBEDDINGS_FILTER_AVAILABLE and EmbeddingsFilter and embeddings:
+                    for r in rows:
+                        content = r.get('source_text') or r.get('docstring') or ''
+                        if not str(content).strip():
+                            continue
+                        rel_path = r.get('rel_path') or r.get('file_name') or 'unknown'
+                        docs.append(Document(
+                            page_content=str(content),
+                            metadata={'source': rel_path, 'rel_path': rel_path},
+                        ))
+                except Exception as exc:
+                    raise_if_budget_exceeded(exc)
+                    logger.warning("search_docs UnifiedDB query failed: %s", exc)
+                finally:
+                    if should_close:
                         try:
-                            ef = EmbeddingsFilter(
-                                embeddings=embeddings, k=k,
-                                similarity_threshold=similarity_threshold
-                            )
-                            vs_docs = list(ef.compress_documents(documents=vs_docs, query=query))
-                        except Exception as exc:
-                            raise_if_budget_exceeded(exc)
-                            vs_docs = vs_docs[:k]
+                            db.close()
+                        except Exception:
+                            pass
+
+            if not docs and retriever_stack:
+                try:
+                    if hasattr(retriever_stack, 'search_docs_semantic'):
+                        docs = list(retriever_stack.search_docs_semantic(query=query, k=cap))
                     else:
-                        vs_docs = vs_docs[:k]
-                    docs.extend(vs_docs)
+                        raw_docs = retriever_stack.search_repository(
+                            query=query, k=min(cap * 3, 24), apply_expansion=False
+                        )
+                        filtered_docs = []
+                        for d in raw_docs:
+                            meta = getattr(d, 'metadata', {}) or {}
+                            stype = str(meta.get('symbol_type', '')).lower()
+                            if (
+                                meta.get('is_doc')
+                                or meta.get('is_documentation')
+                                or stype in DOC_SYMBOL_TYPES
+                                or stype.endswith(('_document', '_section', '_chunk'))
+                            ):
+                                filtered_docs.append(d)
+                        docs = filtered_docs[:cap]
                 except Exception as e:
                     raise_if_budget_exceeded(e)
-                    logger.warning(f"search_docs VS failed: {e}")
+                    logger.warning(f"search_docs retriever failed: {e}")
 
             emit({
                 "type": "tool_end",
@@ -1616,16 +1839,265 @@ def create_codebase_tools(
                 return f"No documentation found for: {query}"
 
             sections = []
-            for i, doc in enumerate(docs):
+            for i, doc in enumerate(docs[:cap]):
                 source = doc.metadata.get('source', doc.metadata.get('rel_path', 'unknown'))
-                sections.append(f"### [{i+1}] {source}\n\n{doc.page_content}")
+                snippet = str(doc.page_content or '')
+                if len(snippet) > 3000:
+                    snippet = snippet[:3000].rstrip() + "\n... [chunk truncated; use get_code(file_path=...) for full lines]"
+                sections.append(f"### [{i+1}] {source}\n\n{snippet}")
 
-            return f"## Documentation: {query}\n\n" + "\n\n---\n\n".join(sections)
+            return _cap_tool_output(
+                f"## Documentation: {query}\n\n" + "\n\n---\n\n".join(sections),
+                14_000,
+            )
 
         except Exception as e:
             raise_if_budget_exceeded(e)
             logger.error(f"search_docs failed: {e}", exc_info=True)
             return f"Documentation search failed: {str(e)}"
+
+    @tool(parse_docstring=True)
+    def search_wiki_pages(query: str, k: int = 6) -> str:
+        """Full-text search across already-generated wiki documentation pages.
+
+        Fast high-level architectural map before reading specific code symbols.
+
+        Args:
+            query: Search query for wiki pages (topic, feature, component, or term)
+            k: Maximum number of wiki pages to return (default 6, max 12)
+        """
+        emit({
+            "type": "tool_start",
+            "tool": "search_wiki_pages",
+            "input": query,
+            "timestamp": datetime.now().isoformat(),
+        })
+        db, should_close = _get_ro_db()
+        if db is None or not hasattr(db, 'search_wiki_pages'):
+            return "Wiki pages FTS index is not available for this repository."
+        try:
+            cap = max(1, min(int(k or 6), 12))
+            hits = db.search_wiki_pages(query, limit=cap)
+            emit({
+                "type": "tool_end",
+                "tool": "search_wiki_pages",
+                "result_count": len(hits),
+                "timestamp": datetime.now().isoformat(),
+            })
+            if not hits:
+                return f"No generated wiki pages matched: {query}"
+            lines = [f"## Wiki Page Matches for: {query} ({len(hits)} hits)\n"]
+            for i, h in enumerate(hits, 1):
+                section = f" [{h['section']}]" if h.get('section') else ''
+                snip = (h.get('snippet') or '').strip()
+                lines.append(
+                    f"{i}. **{h.get('title', h['page_path'])}**{section} "
+                    f"— `{h['page_path']}` ({h.get('line_count', 0)} lines)"
+                )
+                if snip:
+                    lines.append(f"   > {snip}")
+            lines.append("\nTip: call `read_wiki_page(page_path=\"...\")` to read a page section.")
+            return _cap_tool_output('\n'.join(lines), 10_000)
+        except Exception as exc:
+            logger.warning("search_wiki_pages failed: %s", exc)
+            return f"Wiki page search failed: {exc}"
+        finally:
+            if should_close:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+    @tool(parse_docstring=True)
+    def list_wiki_pages() -> str:
+        """List all generated wiki pages grouped by section (repository table of contents)."""
+        emit({
+            "type": "tool_start",
+            "tool": "list_wiki_pages",
+            "input": "list",
+            "timestamp": datetime.now().isoformat(),
+        })
+        db, should_close = _get_ro_db()
+        if db is None or not hasattr(db, 'list_wiki_pages'):
+            return "Wiki pages index is not available for this repository."
+        try:
+            pages = db.list_wiki_pages()
+            emit({
+                "type": "tool_end",
+                "tool": "list_wiki_pages",
+                "result_count": len(pages),
+                "timestamp": datetime.now().isoformat(),
+            })
+            if not pages:
+                return "No generated wiki pages are stored in this index yet."
+            lines = [f"## Generated Wiki Pages ({len(pages)} total)\n"]
+            current_section = None
+            for p in pages:
+                sec = p.get('section') or 'General'
+                if sec != current_section:
+                    current_section = sec
+                    lines.append(f"\n### {sec}")
+                lines.append(f"- `{p['page_path']}` — {p.get('title', '')} ({p.get('line_count', 0)} lines)")
+            return _cap_tool_output('\n'.join(lines), 10_000)
+        except Exception as exc:
+            logger.warning("list_wiki_pages failed: %s", exc)
+            return f"Listing wiki pages failed: {exc}"
+        finally:
+            if should_close:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+    @tool(parse_docstring=True)
+    def read_wiki_page(page_path: str, offset: int = 0, limit: int = 200) -> str:
+        """Read a generated markdown wiki page with 0-based line pagination.
+
+        Args:
+            page_path: Wiki page path (e.g. 'README.md' or 'section/page.md') from list_wiki_pages or search_wiki_pages
+            offset: 0-based starting line offset (default 0)
+            limit: Maximum number of lines to return (default 200, max 400)
+        """
+        emit({
+            "type": "tool_start",
+            "tool": "read_wiki_page",
+            "input": page_path,
+            "timestamp": datetime.now().isoformat(),
+        })
+        db, should_close = _get_ro_db()
+        if db is None or not hasattr(db, 'get_wiki_page'):
+            return "Wiki pages index is not available for this repository."
+        try:
+            page = db.get_wiki_page(page_path, offset=offset, limit=limit)
+            emit({
+                "type": "tool_end",
+                "tool": "read_wiki_page",
+                "result_count": 1 if page else 0,
+                "timestamp": datetime.now().isoformat(),
+            })
+            if not page:
+                return f"Wiki page '{page_path}' not found. Try list_wiki_pages first."
+            header = (
+                f"## {page['title']} (`{page['page_path']}`) "
+                f"[lines {page['start_line']}-{page['end_line']} of {page['total_lines']}]\n\n"
+            )
+            suffix = (
+                f"\n\n... (more lines remain; call read_wiki_page(page_path=\"{page['page_path']}\", offset={page['end_line']}) to continue)"
+                if page.get('truncated')
+                else ""
+            )
+            return _cap_tool_output(header + (page.get('content') or '') + suffix, 20_000)
+        except Exception as exc:
+            logger.warning("read_wiki_page failed: %s", exc)
+            return f"Reading wiki page failed: {exc}"
+        finally:
+            if should_close:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+    @tool(parse_docstring=True)
+    def grep_indexed_code(
+        pattern: str,
+        file_glob: str = '',
+        case_sensitive: bool = False,
+        max_matches: int = 30,
+    ) -> str:
+        """Regex or literal search across all indexed source and config text in UnifiedWikiDB.
+
+        Useful when searching for exact identifiers, error strings, annotations, endpoints,
+        or configuration keys across the indexed codebase without needing a disk clone.
+
+        Args:
+            pattern: Literal string or Python regex (max 200 chars)
+            file_glob: Optional path/extension filter (e.g. '*.py', 'src/auth/*', '*.xml')
+            case_sensitive: Whether match is case-sensitive (default False)
+            max_matches: Maximum matching lines to return (default 30, max 100)
+        """
+        emit({
+            "type": "tool_start",
+            "tool": "grep_indexed_code",
+            "input": pattern,
+            "timestamp": datetime.now().isoformat(),
+        })
+        db, should_close = _get_ro_db()
+        try:
+            res: Optional[Dict[str, Any]] = None
+            if db is not None and hasattr(db, 'grep_nodes'):
+                res = db.grep_nodes(
+                    pattern=pattern,
+                    file_glob=file_glob,
+                    case_sensitive=case_sensitive,
+                    max_matches=max_matches,
+                )
+            elif code_graph is not None:
+                raw = (pattern or '').strip()[:200]
+                if not raw:
+                    return "Provide a non-empty pattern."
+                flags = 0 if case_sensitive else re.IGNORECASE
+                try:
+                    compiled = re.compile(raw, flags)
+                except re.error:
+                    compiled = re.compile(re.escape(raw), flags)
+                cap = max(1, min(int(max_matches or 30), 100))
+                matches = []
+                norm_g = (file_glob or '').strip().replace('\\', '/').lstrip('/')
+                for nid, data in code_graph.nodes(data=True):
+                    rp = (data.get('rel_path') or data.get('file_path') or '').replace('\\', '/')
+                    if norm_g and not fnmatch(rp, norm_g if '/' in norm_g else f'*{norm_g}'):
+                        continue
+                    text = data.get('content') or data.get('source_text') or ''
+                    if not text or not compiled.search(text):
+                        continue
+                    base_line = max(1, int(data.get('start_line') or 1))
+                    for idx, line in enumerate(text.splitlines()):
+                        if compiled.search(line):
+                            matches.append({
+                                'rel_path': rp,
+                                'symbol_name': data.get('symbol_name', ''),
+                                'symbol_type': data.get('symbol_type', ''),
+                                'line_number': base_line + idx,
+                                'line_text': line.rstrip()[:220],
+                            })
+                            if len(matches) >= cap:
+                                break
+                    if len(matches) >= cap:
+                        break
+                res = {'matches': matches, 'truncated': len(matches) >= cap}
+            else:
+                return "Indexed code store is not available."
+
+            if res.get('error'):
+                return str(res['error'])
+
+            matches = res.get('matches') or []
+            emit({
+                "type": "tool_end",
+                "tool": "grep_indexed_code",
+                "result_count": len(matches),
+                "timestamp": datetime.now().isoformat(),
+            })
+            if not matches:
+                scope_msg = f" matching `{file_glob}`" if file_glob else ""
+                return f"No indexed matches found for `{pattern}`{scope_msg}."
+
+            lines = [f"## Indexed Grep Matches for `{pattern}` ({len(matches)} shown)\n"]
+            for m in matches:
+                sym = f" [{m['symbol_name']}]" if m.get('symbol_name') else ""
+                lines.append(f"- `{m['rel_path']}:{m['line_number']}`{sym}: `{m['line_text']}`")
+            if res.get('truncated'):
+                lines.append("\n... (match limit reached; narrow file_glob or pattern)")
+            return _cap_tool_output('\n'.join(lines), 12_000)
+        except Exception as exc:
+            logger.warning("grep_indexed_code failed: %s", exc)
+            return f"Indexed grep failed: {exc}"
+        finally:
+            if should_close and db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
 
     # ================================================================
     # SPEC-2: JQL Structured Query Tool
@@ -1706,10 +2178,13 @@ def create_codebase_tools(
             return f"Query failed: {str(e)}"
 
     # ================================================================
-    # Tool Selection: feature-flag gated
+    # Tool Selection: progressive parameter or env-flag gated
     # ================================================================
-    _progressive = os.environ.get('DEEPWIKI_PROGRESSIVE_TOOLS', '').strip()
-    _use_progressive = _progressive in ('1', 'true', 'yes')
+    if progressive is not None:
+        _use_progressive = bool(progressive)
+    else:
+        _progressive = os.environ.get('DEEPWIKI_PROGRESSIVE_TOOLS', '').strip().lower()
+        _use_progressive = _progressive in ('1', 'true', 'yes')
 
     if _use_progressive:
         logger.info("[RESEARCH_TOOLS] Using progressive disclosure tools (SPEC-5)")
@@ -1718,6 +2193,10 @@ def create_codebase_tools(
             get_relationships_tool,
             get_code,
             search_docs,
+            search_wiki_pages,
+            list_wiki_pages,
+            read_wiki_page,
+            grep_indexed_code,
             query_graph,
             think,
         ]

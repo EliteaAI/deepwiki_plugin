@@ -272,6 +272,37 @@ CREATE VIRTUAL TABLE IF NOT EXISTS repo_fts USING fts5(
 );
 """
 
+_SCHEMA_IDENT_FTS5 = """
+CREATE VIRTUAL TABLE IF NOT EXISTS repo_ident_fts USING fts5(
+    node_id UNINDEXED,
+    symbol_name,
+    name_tokens,
+    rel_path,
+    tokenize='porter unicode61'
+);
+"""
+
+_SCHEMA_WIKI_PAGES = """
+CREATE TABLE IF NOT EXISTS wiki_pages (
+    page_path  TEXT PRIMARY KEY,
+    title      TEXT DEFAULT '',
+    section    TEXT DEFAULT '',
+    content    TEXT DEFAULT '',
+    line_count INTEGER DEFAULT 0
+);
+"""
+
+_SCHEMA_WIKI_PAGES_FTS5 = """
+CREATE VIRTUAL TABLE IF NOT EXISTS wiki_pages_fts USING fts5(
+    page_path UNINDEXED,
+    title,
+    section,
+    path_tokens,
+    content,
+    tokenize='porter unicode61'
+);
+"""
+
 _SCHEMA_META = """
 CREATE TABLE IF NOT EXISTS wiki_meta (
     key    TEXT PRIMARY KEY,
@@ -292,7 +323,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS repo_vec USING vec0(
 # Architectural symbols — shared with graph_builder
 # ═══════════════════════════════════════════════════════════════════════════
 try:
-    from .constants import ARCHITECTURAL_SYMBOLS, DOC_SYMBOL_TYPES, is_test_path
+    from .constants import (
+        ARCHITECTURAL_SYMBOLS,
+        DOC_SYMBOL_TYPES,
+        SYNTHETIC_EDGE_CLASSES,
+        is_test_path,
+    )
 except ImportError:
     ARCHITECTURAL_SYMBOLS = {
         'class', 'interface', 'struct', 'enum', 'trait',
@@ -300,6 +336,9 @@ except ImportError:
         'module_doc', 'file_doc',
     }
     DOC_SYMBOL_TYPES = {'module_doc', 'file_doc'}
+    SYNTHETIC_EDGE_CLASSES = frozenset({
+        'directory', 'lexical', 'semantic', 'doc', 'bridge',
+    })
 
     def is_test_path(rel_path: str) -> bool:  # noqa: D103
         return False
@@ -319,6 +358,37 @@ _BULK_ROWS = 5000
 # Maximum candidate rows for indexed in-memory L2 vector search before falling
 # back to sqlite-vec global KNN.
 _SCOPED_VEC_SCAN_LIMIT = 2000
+# Maximum character length per node passed to embedding APIs (prevents
+# oversized nodes from failing an entire embedding batch).
+_MAX_EMBED_TEXT_CHARS = int(os.getenv("DEEPWIKI_MAX_EMBED_CHARS", "24000"))
+
+_FTS_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+    "how", "in", "is", "it", "of", "on", "or", "that", "the", "this",
+    "to", "what", "where", "which", "who", "why", "with",
+})
+
+_CAMEL_BOUNDARY_RE_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_RE_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_NON_ALNUM_SEP_RE = re.compile(r"[._/\-]+")
+
+
+def _split_identifier_tokens(text: str, extra: str = "") -> str:
+    """Split camelCase/PascalCase/snake_case identifiers and paths into FTS tokens."""
+    combined = f"{text or ''} {extra or ''}".strip()
+    if not combined:
+        return ""
+    s = _NON_ALNUM_SEP_RE.sub(" ", combined)
+    s = _CAMEL_BOUNDARY_RE_1.sub(r"\1 \2", s)
+    s = _CAMEL_BOUNDARY_RE_2.sub(r"\1 \2", s)
+    tokens: List[str] = []
+    seen: Set[str] = set()
+    for tok in s.split():
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            tokens.append(tok)
+    return " ".join(tokens)
 
 
 def _sanitize_fts5_query(query: str) -> str:
@@ -335,6 +405,52 @@ def _sanitize_fts5_query(query: str) -> str:
         else:
             parts.append(f'"{tok}"')
     return " ".join(parts)
+
+
+def _build_fts5_or_query(query: str) -> str:
+    """Build a lenient FTS5 OR fallback query with stop-word filtering & camelCase split."""
+    if not query:
+        return ""
+    raw_tokens = re.findall(r"\w+\*?", query, re.UNICODE)[:16]
+    if not raw_tokens:
+        return ""
+    filtered = [t for t in raw_tokens if t.rstrip("*").lower() not in _FTS_STOP_WORDS]
+    base_tokens = filtered if filtered else raw_tokens
+
+    expanded: List[str] = []
+    seen: Set[str] = set()
+    for tok in base_tokens:
+        bare = tok.rstrip("*")
+        is_prefix = tok.endswith("*") and len(tok) > 1
+        key = bare.lower() + ("*" if is_prefix else "")
+        if key not in seen:
+            seen.add(key)
+            expanded.append(f'"{bare}"*' if is_prefix else f'"{bare}"')
+        split_parts = _split_identifier_tokens(bare).split()
+        if len(split_parts) > 1:
+            for part in split_parts:
+                pkey = part.lower()
+                if len(part) >= 2 and pkey not in _FTS_STOP_WORDS and pkey not in seen:
+                    seen.add(pkey)
+                    expanded.append(f'"{part}"')
+        if len(expanded) >= 24:
+            break
+    return " OR ".join(expanded)
+
+
+def _normalize_file_glob(file_glob: str) -> str:
+    """Normalize a path glob for SQLite ``GLOB`` matching on ``rel_path``."""
+    g = (file_glob or "").strip().replace("\\", "/")
+    if not g:
+        return ""
+    while g.startswith("./"):
+        g = g[2:]
+    g = g.lstrip("/")
+    if not any(ch in g for ch in ("*", "?", "[")):
+        return f"*{g}*"
+    if "/" not in g and not g.startswith("*"):
+        return f"*{g}"
+    return g
 
 
 def _path_prefix_bounds(path_prefix: str) -> Optional[Tuple[str, str]]:
@@ -407,7 +523,9 @@ class UnifiedWikiDB:
         """
         self.db_path = Path(db_path)
         self.embedding_dim = embedding_dim
+        self._readonly = readonly
         self._vec_available = False
+        self._fts_extended_cache: Optional[bool] = None
 
         if readonly:
             uri = f"file:{self.db_path}?mode=ro"
@@ -421,13 +539,13 @@ class UnifiedWikiDB:
             )
 
         self.conn.row_factory = sqlite3.Row  # dict-like rows
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
+        if not readonly:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute(f"PRAGMA journal_size_limit={_WAL_SIZE_LIMIT_BYTES}")
         self.conn.execute("PRAGMA cache_size=-65536")   # 64 MB
         self.conn.execute("PRAGMA mmap_size=268435456")  # 256 MB
         self.conn.execute("PRAGMA foreign_keys=ON")
-        if not readonly:
-            self.conn.execute(f"PRAGMA journal_size_limit={_WAL_SIZE_LIMIT_BYTES}")
 
         self._load_extensions()
         if not readonly:
@@ -464,6 +582,9 @@ class UnifiedWikiDB:
         cur.executescript(_SCHEMA_EDGES)
         cur.executescript(_SCHEMA_EDGES_INDEXES)
         cur.executescript(_SCHEMA_FTS5)
+        cur.executescript(_SCHEMA_IDENT_FTS5)
+        cur.executescript(_SCHEMA_WIKI_PAGES)
+        cur.executescript(_SCHEMA_WIKI_PAGES_FTS5)
         cur.executescript(_SCHEMA_META)
 
         if self._vec_available:
@@ -476,6 +597,28 @@ class UnifiedWikiDB:
                 self._vec_available = False
 
         self.conn.commit()
+
+    def _table_exists(self, table_name: str) -> bool:
+        """Check whether a table or virtual table exists (safe in readonly mode)."""
+        row = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+    def _has_extended_repo_fts(self) -> bool:
+        """Return True if ``repo_fts`` uses the 7-column schema (``name_tokens``, ``rel_path``)."""
+        if self._fts_extended_cache is not None:
+            return self._fts_extended_cache
+        try:
+            cols = {
+                row[1]
+                for row in self.conn.execute("PRAGMA table_info(repo_fts)").fetchall()
+            }
+            self._fts_extended_cache = ("name_tokens" in cols and "rel_path" in cols)
+        except sqlite3.OperationalError:
+            self._fts_extended_cache = False
+        return self._fts_extended_cache
 
     # ------------------------------------------------------------------
     # Schema migrations — add columns missing from older DBs
@@ -730,6 +873,124 @@ class UnifiedWikiDB:
     def node_count(self) -> int:
         return self.conn.execute("SELECT count(*) FROM repo_nodes").fetchone()[0]
 
+    def get_file_nodes(
+        self, file_path: str, limit: int = 500
+    ) -> List[Dict[str, Any]]:
+        """Fetch nodes belonging to a relative file path (exact first, then suffix match)."""
+        norm = (file_path or "").strip().replace("\\", "/").lstrip("/")
+        if not norm:
+            return []
+        rows = self.conn.execute(
+            "SELECT * FROM repo_nodes WHERE rel_path = ? "
+            "ORDER BY start_line ASC, end_line ASC, node_id ASC LIMIT ?",
+            (norm, limit),
+        ).fetchall()
+        if rows:
+            return [dict(r) for r in rows]
+
+        rows = self.conn.execute(
+            "SELECT * FROM repo_nodes WHERE LOWER(rel_path) = LOWER(?) "
+            "ORDER BY start_line ASC, end_line ASC, node_id ASC LIMIT ?",
+            (norm, limit),
+        ).fetchall()
+        if rows:
+            return [dict(r) for r in rows]
+
+        rows = self.conn.execute(
+            "SELECT * FROM repo_nodes WHERE rel_path GLOB ? "
+            "ORDER BY length(rel_path) ASC, start_line ASC, end_line ASC LIMIT ?",
+            (f"*/{norm}", limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def grep_nodes(
+        self,
+        pattern: str,
+        file_glob: str = "",
+        case_sensitive: bool = False,
+        max_matches: int = 30,
+        max_rows_scanned: int = 50_000,
+    ) -> Dict[str, Any]:
+        """Bounded literal/regex grep over ``repo_nodes.source_text`` without disk checkout."""
+        raw = (pattern or "").strip()
+        if not raw:
+            return {"matches": [], "scanned_rows": 0, "truncated": False, "error": "Empty pattern"}
+        if len(raw) > 200:
+            raw = raw[:200]
+
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            compiled = re.compile(raw, flags)
+        except re.error:
+            compiled = re.compile(re.escape(raw), flags)
+
+        limit = max(1, min(int(max_matches or 30), 100))
+        norm_glob = _normalize_file_glob(file_glob)
+
+        conds = ["source_text IS NOT NULL AND source_text != ''"]
+        params: List[Any] = []
+        if norm_glob:
+            conds.append("rel_path GLOB ?")
+            params.append(norm_glob)
+
+        sql = (
+            "SELECT node_id, rel_path, symbol_name, symbol_type, start_line, source_text "
+            f"FROM repo_nodes WHERE {' AND '.join(conds)} ORDER BY rel_path, start_line"
+        )
+
+        matches: List[Dict[str, Any]] = []
+        seen_locations: Set[Tuple[str, int, str]] = set()
+        scanned = 0
+        truncated = False
+        cur = self.conn.execute(sql, params)
+        try:
+            while True:
+                batch = cur.fetchmany(500)
+                if not batch:
+                    break
+                for row in batch:
+                    scanned += 1
+                    if scanned > max_rows_scanned:
+                        truncated = True
+                        break
+                    text = row["source_text"] or ""
+                    if not compiled.search(text):
+                        continue
+                    rel_path = row["rel_path"] or ""
+                    base_line = int(row["start_line"] or 1)
+                    if base_line < 1:
+                        base_line = 1
+                    for idx, line in enumerate(text.splitlines()):
+                        if compiled.search(line):
+                            abs_line = base_line + idx
+                            loc_key = (rel_path, abs_line, line.strip()[:120])
+                            if loc_key in seen_locations:
+                                continue
+                            seen_locations.add(loc_key)
+                            matches.append({
+                                "node_id": row["node_id"],
+                                "rel_path": rel_path,
+                                "symbol_name": row["symbol_name"] or "",
+                                "symbol_type": row["symbol_type"] or "",
+                                "line_number": abs_line,
+                                "line_text": line.rstrip()[:220],
+                            })
+                            if len(matches) >= limit:
+                                truncated = True
+                                break
+                    if len(matches) >= limit:
+                        break
+                if truncated:
+                    break
+        finally:
+            cur.close()
+
+        return {
+            "matches": matches,
+            "scanned_rows": scanned,
+            "truncated": truncated,
+        }
+
     # ══════════════════════════════════════════════════════════════════
     # EDGE operations
     # ══════════════════════════════════════════════════════════════════
@@ -787,48 +1048,84 @@ class UnifiedWikiDB:
         self.conn.executemany(sql, rows)
 
     def get_edges_from(
-        self, node_id: str, rel_types: Optional[List[str]] = None
+        self,
+        node_id: str,
+        rel_types: Optional[List[str]] = None,
+        exclude_synthetic: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Get outgoing edges from a node, optionally filtered by type."""
+        """Get outgoing edges from a node, optionally filtered by type and edge class."""
+        conditions = ["source_id = ?"]
+        params: List[Any] = [node_id]
         if rel_types:
             placeholders = ",".join("?" * len(rel_types))
-            rows = self.conn.execute(
-                f"SELECT * FROM repo_edges WHERE source_id = ? AND rel_type IN ({placeholders})",
-                [node_id] + rel_types,
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM repo_edges WHERE source_id = ?", (node_id,)
-            ).fetchall()
+            conditions.append(f"rel_type IN ({placeholders})")
+            params.extend(rel_types)
+        if exclude_synthetic:
+            synth = sorted(SYNTHETIC_EDGE_CLASSES)
+            placeholders = ",".join("?" * len(synth))
+            conditions.append(f"COALESCE(edge_class, 'structural') NOT IN ({placeholders})")
+            params.extend(synth)
+        rows = self.conn.execute(
+            f"SELECT * FROM repo_edges WHERE {' AND '.join(conditions)}",
+            params,
+        ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_edges_to(self, node_id: str) -> List[Dict[str, Any]]:
-        """Get incoming edges to a node."""
+    def get_edges_to(
+        self,
+        node_id: str,
+        rel_types: Optional[List[str]] = None,
+        exclude_synthetic: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Get incoming edges to a node, optionally filtered by type and edge class."""
+        conditions = ["target_id = ?"]
+        params: List[Any] = [node_id]
+        if rel_types:
+            placeholders = ",".join("?" * len(rel_types))
+            conditions.append(f"rel_type IN ({placeholders})")
+            params.extend(rel_types)
+        if exclude_synthetic:
+            synth = sorted(SYNTHETIC_EDGE_CLASSES)
+            placeholders = ",".join("?" * len(synth))
+            conditions.append(f"COALESCE(edge_class, 'structural') NOT IN ({placeholders})")
+            params.extend(synth)
         rows = self.conn.execute(
-            "SELECT * FROM repo_edges WHERE target_id = ?", (node_id,)
+            f"SELECT * FROM repo_edges WHERE {' AND '.join(conditions)}",
+            params,
         ).fetchall()
         return [dict(r) for r in rows]
 
     def get_neighbors(
-        self, node_id: str, hops: int = 1, direction: str = "out"
+        self,
+        node_id: str,
+        hops: int = 1,
+        direction: str = "out",
+        exclude_synthetic: bool = False,
     ) -> Set[str]:
         """Get neighbor node IDs within *hops* distance."""
         visited: Set[str] = set()
         frontier = {node_id}
+        synth_clause = ""
+        synth_params: List[Any] = []
+        if exclude_synthetic:
+            synth = sorted(SYNTHETIC_EDGE_CLASSES)
+            placeholders = ",".join("?" * len(synth))
+            synth_clause = f" AND COALESCE(edge_class, 'structural') NOT IN ({placeholders})"
+            synth_params = synth
 
         for _ in range(hops):
             next_frontier: Set[str] = set()
             for nid in frontier:
                 if direction in ("out", "both"):
                     for row in self.conn.execute(
-                        "SELECT target_id FROM repo_edges WHERE source_id = ?",
-                        (nid,),
+                        f"SELECT target_id FROM repo_edges WHERE source_id = ?{synth_clause}",
+                        [nid] + synth_params,
                     ):
                         next_frontier.add(row[0])
                 if direction in ("in", "both"):
                     for row in self.conn.execute(
-                        "SELECT source_id FROM repo_edges WHERE target_id = ?",
-                        (nid,),
+                        f"SELECT source_id FROM repo_edges WHERE target_id = ?{synth_clause}",
+                        [nid] + synth_params,
                     ):
                         next_frontier.add(row[0])
             visited |= frontier
@@ -861,24 +1158,48 @@ class UnifiedWikiDB:
     # ══════════════════════════════════════════════════════════════════
 
     def _populate_fts5(self) -> None:
-        """Populate FTS5 table from repo_nodes (full rebuild)."""
+        """Populate FTS5 tables (``repo_fts`` and ``repo_ident_fts``) from ``repo_nodes``."""
+        has_ident = self._table_exists("repo_ident_fts")
         self.conn.execute("DELETE FROM repo_fts")
+        if has_ident:
+            self.conn.execute("DELETE FROM repo_ident_fts")
         self.conn.commit()
-        # Copy in rowid ranges, one commit per range, so the WAL holds one
-        # range instead of the whole text corpus. Rows go in the same rowid
-        # order as a single INSERT…SELECT, so repo_fts contents are the same.
         lo_rowid, max_rowid = self.conn.execute(
             "SELECT min(rowid), max(rowid) FROM repo_nodes"
         ).fetchone()
         for lo in range((lo_rowid or 1) - 1, max_rowid or 0, _BULK_ROWS):
-            self.conn.execute("""
+            self.conn.execute(
+                """
                 INSERT INTO repo_fts (node_id, symbol_name, signature, docstring, source_text)
                 SELECT node_id, symbol_name, signature, docstring, source_text
                 FROM repo_nodes WHERE rowid > ? AND rowid <= ? ORDER BY rowid
-            """, (lo, lo + _BULK_ROWS))
+                """,
+                (lo, lo + _BULK_ROWS),
+            )
+            if has_ident:
+                rows = self.conn.execute(
+                    "SELECT node_id, symbol_name, rel_path FROM repo_nodes "
+                    "WHERE rowid > ? AND rowid <= ? ORDER BY rowid",
+                    (lo, lo + _BULK_ROWS),
+                ).fetchall()
+                if rows:
+                    ident_rows = [
+                        (
+                            r["node_id"],
+                            r["symbol_name"] or "",
+                            _split_identifier_tokens(r["symbol_name"] or "", r["rel_path"] or ""),
+                            r["rel_path"] or "",
+                        )
+                        for r in rows
+                    ]
+                    self.conn.executemany(
+                        "INSERT INTO repo_ident_fts (node_id, symbol_name, name_tokens, rel_path) "
+                        "VALUES (?, ?, ?, ?)",
+                        ident_rows,
+                    )
             self.conn.commit()
         self.checkpoint_wal()
-        logger.debug("FTS5 index rebuilt (%d rows)", self.node_count())
+        logger.debug("FTS5 index rebuilt (%d rows, ident=%s)", self.node_count(), has_ident)
 
     def search_fts5(
         self,
@@ -887,69 +1208,114 @@ class UnifiedWikiDB:
         cluster_id: Optional[int] = None,
         symbol_types: Optional[List[str]] = None,
         limit: int = 20,
+        *,
+        is_doc: Optional[bool] = None,
+        allow_or_fallback: bool = False,
     ) -> List[Dict[str, Any]]:
-        """BM25-ranked text search with optional path/cluster/type filtering.
+        """BM25-ranked text search across ``repo_fts`` and ``repo_ident_fts``.
 
         Returns list of dicts with node metadata + ``fts_rank`` score.
         """
         if not query or not query.strip():
             return []
 
-        # Sanitize query into double-quoted FTS5 tokens so XML punctuation,
-        # dots, colons, and FTS5 keywords never trigger syntax errors.
         safe_query = _sanitize_fts5_query(query)
         if not safe_query:
             return []
 
-        conditions = ["repo_fts MATCH ?"]
-        params: list = [safe_query]
+        extra_conditions: List[str] = []
+        extra_params: list = []
 
         if path_prefix:
             bounds = _path_prefix_bounds(path_prefix)
             if bounds is not None:
-                conditions.append("m.rel_path >= ? AND m.rel_path < ?")
-                params.extend(bounds)
+                extra_conditions.append("m.rel_path >= ? AND m.rel_path < ?")
+                extra_params.extend(bounds)
             else:
-                conditions.append("m.rel_path GLOB ?")
-                params.append(path_prefix.rstrip("/") + "/*" if not path_prefix.endswith("*") else path_prefix)
+                extra_conditions.append("m.rel_path GLOB ?")
+                extra_params.append(
+                    path_prefix.rstrip("/") + "/*"
+                    if not path_prefix.endswith("*")
+                    else path_prefix
+                )
 
         if cluster_id is not None:
-            conditions.append("m.macro_cluster = ?")
-            params.append(cluster_id)
+            extra_conditions.append("m.macro_cluster = ?")
+            extra_params.append(cluster_id)
 
         if symbol_types:
             placeholders = ",".join("?" * len(symbol_types))
-            conditions.append(f"m.symbol_type IN ({placeholders})")
-            params.extend(symbol_types)
+            extra_conditions.append(f"m.symbol_type IN ({placeholders})")
+            extra_params.extend(symbol_types)
 
-        params.append(limit)
-        where = " AND ".join(conditions)
+        if is_doc is not None:
+            extra_conditions.append("m.is_doc = ?")
+            extra_params.append(1 if is_doc else 0)
 
-        sql = f"""
-        SELECT
-            m.*,
-            f.rank AS fts_rank
-        FROM repo_fts f
-        JOIN repo_nodes m ON f.node_id = m.node_id
-        WHERE {where}
-        ORDER BY f.rank
-        LIMIT ?
-        """
+        has_ident = self._table_exists("repo_ident_fts")
+        has_extended = self._has_extended_repo_fts()
+        # Note: SQLite FTS5 bm25() expects weights for ALL columns including UNINDEXED col 0.
+        repo_bm25 = (
+            "bm25(repo_fts, 0.0, 10.0, 8.0, 5.0, 3.0, 2.0, 1.0)"
+            if has_extended
+            else "bm25(repo_fts, 0.0, 10.0, 3.0, 2.0, 1.0)"
+        )
+        ident_bm25 = "bm25(repo_ident_fts, 0.0, 10.0, 8.0, 5.0)"
 
-        try:
-            rows = self.conn.execute(sql, params).fetchall()
-            return [_attach_score_norm(dict(r)) for r in rows]
-        except sqlite3.OperationalError as exc:
-            # FTS5 query syntax errors — fall back to prefix search on last token
-            logger.debug("FTS5 query failed (%s), trying prefix match", exc)
-            if safe_query.endswith("*"):
-                return []
-            params[0] = safe_query + "*"
+        def _query_table(table_name: str, bm25_expr: str, fts_expr: str, row_limit: int) -> List[Dict[str, Any]]:
+            conditions = [f"{table_name} MATCH ?"] + extra_conditions
+            params: list = [fts_expr] + extra_params + [row_limit]
+            sql = f"""
+            SELECT
+                m.*,
+                {bm25_expr} AS fts_rank
+            FROM {table_name} f
+            JOIN repo_nodes m ON f.node_id = m.node_id
+            WHERE {' AND '.join(conditions)}
+            ORDER BY fts_rank
+            LIMIT ?
+            """
             try:
                 rows = self.conn.execute(sql, params).fetchall()
-                return [_attach_score_norm(dict(r)) for r in rows]
-            except sqlite3.OperationalError:
-                return []
+                return [dict(r) for r in rows]
+            except sqlite3.OperationalError as exc:
+                logger.debug("%s query failed (%s), trying prefix match", table_name, exc)
+                if fts_expr.endswith("*"):
+                    return []
+                try:
+                    prefix_params = [fts_expr + "*"] + extra_params + [row_limit]
+                    rows = self.conn.execute(sql, prefix_params).fetchall()
+                    return [dict(r) for r in rows]
+                except sqlite3.OperationalError:
+                    return []
+
+        def _run_fts(fts_expr: str, row_limit: int) -> List[Dict[str, Any]]:
+            merged: Dict[str, Dict[str, Any]] = {}
+            for row in _query_table("repo_fts", repo_bm25, fts_expr, row_limit):
+                merged[row["node_id"]] = row
+            if has_ident:
+                for row in _query_table("repo_ident_fts", ident_bm25, fts_expr, row_limit):
+                    nid = row["node_id"]
+                    prev = merged.get(nid)
+                    if prev is None or float(row.get("fts_rank") or 0.0) < float(prev.get("fts_rank") or 0.0):
+                        merged[nid] = row
+            ranked = sorted(merged.values(), key=lambda r: float(r.get("fts_rank") or 0.0))[:row_limit]
+            return [_attach_score_norm(r) for r in ranked]
+
+        results = _run_fts(safe_query, limit)
+
+        if allow_or_fallback and len(results) < min(3, limit):
+            or_query = _build_fts5_or_query(query)
+            if or_query and or_query != safe_query:
+                seen_ids = {r["node_id"] for r in results}
+                for row in _run_fts(or_query, limit):
+                    if row["node_id"] not in seen_ids:
+                        seen_ids.add(row["node_id"])
+                        results.append(row)
+                        if len(results) >= limit:
+                            break
+
+        return results[:limit]
 
     def search_fts_with_path(
         self,
@@ -1048,6 +1414,36 @@ class UnifiedWikiDB:
         rows = [(nid, _serialize_float32_vec(vec)) for nid, vec in embeddings]
         self.conn.executemany(sql, rows)
 
+    def _embed_batch_with_bisect(
+        self,
+        embedding_fn: Callable[[List[str]], List[List[float]]],
+        node_ids: List[str],
+        texts: List[str],
+    ) -> List[Tuple[str, List[float]]]:
+        """Embed a batch, bisecting only on payload/input validation errors."""
+        if not texts:
+            return []
+        try:
+            vectors = embedding_fn(texts)
+            return list(zip(node_ids, vectors))
+        except Exception as exc:
+            raise_if_budget_exceeded(exc)
+            msg = str(exc).lower()
+            is_input_error = isinstance(exc, ValueError) or any(
+                tok in msg
+                for tok in ("context length", "too long", "maximum", "token", "400", "413", "invalid input")
+            )
+            if not is_input_error or len(texts) == 1:
+                logger.warning(
+                    "populate_embeddings: batch (size=%d) failed: %s",
+                    len(texts), exc,
+                )
+                return []
+            mid = len(texts) // 2
+            left = self._embed_batch_with_bisect(embedding_fn, node_ids[:mid], texts[:mid])
+            right = self._embed_batch_with_bisect(embedding_fn, node_ids[mid:], texts[mid:])
+            return left + right
+
     def populate_embeddings(
         self,
         embedding_fn: Callable[[List[str]], List[List[float]]],
@@ -1056,20 +1452,9 @@ class UnifiedWikiDB:
         """Embed all nodes' text and populate the ``repo_vec`` table.
 
         Uses ``embed_documents`` (batch API) for throughput.  Nodes whose
-        ``source_text`` is empty or whitespace-only are skipped.
-
-        Parameters
-        ----------
-        embedding_fn : callable
-            ``(List[str]) -> List[List[float]]``  — batch text embedder.
-            Typically ``embeddings.embed_documents``.
-        batch_size : int
-            Number of texts per embedding API call (default 64).
-
-        Returns
-        -------
-        int
-            Number of embeddings stored.
+        ``source_text`` is empty or whitespace-only are skipped. Oversized
+        texts are truncated to ``_MAX_EMBED_TEXT_CHARS`` and failing batches
+        are bisected so one bad row never drops healthy neighbors.
         """
         if not self._vec_available:
             logger.warning("populate_embeddings: sqlite-vec not available, skipping")
@@ -1084,18 +1469,12 @@ class UnifiedWikiDB:
             f"SELECT count(*) FROM repo_nodes WHERE {text_filter}"
         ).fetchone()[0]
 
-        # Keyset pages by rowid (the same order a plain scan returns), each
-        # fully fetched before its commit: an open read cursor would make the
-        # WAL checkpoint fail. The page size is a multiple of batch_size so
-        # the embed batches are the same as in one pass over all rows.
         page_rows = max(batch_size, (_EMBED_PAGE_ROWS // batch_size) * batch_size)
         last_rowid = -(2 ** 63)
         offset = 0
         pages = 0
 
         total = 0
-        # Large repos embed hundreds of thousands of nodes here; without
-        # periodic progress the phase is indistinguishable from a hang.
         progress_every = max(batch_size, 20_000)
         t0 = time.monotonic()
         logger.info("populate_embeddings: embedding %d nodes (batch=%d)", n_rows, batch_size)
@@ -1117,22 +1496,18 @@ class UnifiedWikiDB:
                         i, n_rows, time.monotonic() - t0,
                     )
                 batch = rows[j : j + batch_size]
-                texts = [r["source_text"] for r in batch]
+                texts = [
+                    (r["source_text"][:_MAX_EMBED_TEXT_CHARS]
+                     if len(r["source_text"]) > _MAX_EMBED_TEXT_CHARS
+                     else r["source_text"])
+                    for r in batch
+                ]
                 node_ids = [r["node_id"] for r in batch]
 
-                try:
-                    vectors = embedding_fn(texts)
-                except Exception as exc:
-                    raise_if_budget_exceeded(exc)
-                    logger.warning(
-                        "populate_embeddings: batch %d–%d failed: %s",
-                        i, i + len(batch), exc,
-                    )
-                    continue
-
-                pairs = list(zip(node_ids, vectors))
-                self.upsert_embeddings_batch(pairs)
-                total += len(pairs)
+                pairs = self._embed_batch_with_bisect(embedding_fn, node_ids, texts)
+                if pairs:
+                    self.upsert_embeddings_batch(pairs)
+                    total += len(pairs)
 
             offset += len(rows)
             del rows
@@ -1232,6 +1607,9 @@ class UnifiedWikiDB:
         k: int = 10,
         path_prefix: Optional[str] = None,
         cluster_id: Optional[int] = None,
+        *,
+        symbol_types: Optional[List[str]] = None,
+        is_doc: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """KNN vector search with optional metadata filtering.
 
@@ -1240,10 +1618,8 @@ class UnifiedWikiDB:
         if not self._vec_available:
             return []
 
-        # When scoped by path_prefix or cluster_id, fetch candidate node_ids
-        # via indexed B-tree lookups first so we avoid scanning the entire
-        # repo_vec table and avoid missing local matches outside global top-k.
-        if path_prefix or cluster_id is not None:
+        has_filter = bool(path_prefix or cluster_id is not None or symbol_types or is_doc is not None)
+        if has_filter:
             cand_conds: List[str] = []
             cand_params: list = []
             if path_prefix:
@@ -1261,6 +1637,13 @@ class UnifiedWikiDB:
             if cluster_id is not None:
                 cand_conds.append("macro_cluster = ?")
                 cand_params.append(cluster_id)
+            if symbol_types:
+                placeholders = ",".join("?" * len(symbol_types))
+                cand_conds.append(f"symbol_type IN ({placeholders})")
+                cand_params.extend(symbol_types)
+            if is_doc is not None:
+                cand_conds.append("is_doc = ?")
+                cand_params.append(1 if is_doc else 0)
 
             try:
                 cand_rows = self.conn.execute(
@@ -1283,8 +1666,7 @@ class UnifiedWikiDB:
 
         blob = _serialize_float32_vec(embedding)
 
-        # sqlite-vec KNN base query
-        conditions = []
+        conditions: List[str] = []
         params: list = []
 
         if path_prefix:
@@ -1295,8 +1677,19 @@ class UnifiedWikiDB:
             conditions.append("m.macro_cluster = ?")
             params.append(cluster_id)
 
-        # Build query — vec search is the core, metadata filters via JOIN
+        if symbol_types:
+            placeholders = ",".join("?" * len(symbol_types))
+            conditions.append(f"m.symbol_type IN ({placeholders})")
+            params.extend(symbol_types)
+
+        if is_doc is not None:
+            conditions.append("m.is_doc = ?")
+            params.append(1 if is_doc else 0)
+
         where_extra = (" AND " + " AND ".join(conditions)) if conditions else ""
+        # When filtering after sqlite-vec KNN (exceeded candidate limit), over-fetch
+        # so filtered-out rows don't starve the top-k result set.
+        knn_k = min(max(k * 6, k), 400) if conditions else k
 
         sql = f"""
         SELECT
@@ -1307,10 +1700,11 @@ class UnifiedWikiDB:
         JOIN repo_nodes m ON v.node_id = m.node_id
         WHERE v.embedding MATCH ? AND k = ?
         {where_extra}
+        LIMIT ?
         """
 
         try:
-            all_params = [blob, k] + params
+            all_params = [blob, knn_k] + params + [k]
             rows = self.conn.execute(sql, all_params).fetchall()
             return [dict(r) for r in rows]
         except Exception as exc:
@@ -1353,35 +1747,31 @@ class UnifiedWikiDB:
         embedding: Optional[List[float]] = None,
         path_prefix: Optional[str] = None,
         cluster_id: Optional[int] = None,
-        fts_weight: float = 0.4,
-        vec_weight: float = 0.6,
+        fts_weight: float = 0.5,
+        vec_weight: float = 0.5,
         limit: int = 20,
         fts_k: int = 30,
         vec_k: int = 30,
+        *,
+        symbol_types: Optional[List[str]] = None,
+        is_doc: Optional[bool] = None,
+        allow_or_fallback: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Hybrid BM25 + Vector search with Reciprocal Rank Fusion.
+        """Hybrid BM25 + Vector search with balanced RRF fusion & exact-name boost.
 
         Falls back to FTS5-only when vectors are unavailable.
-
-        Args:
-            query: Text query for FTS5
-            embedding: Vector for KNN (if None, FTS5-only)
-            path_prefix: Restrict to paths matching this prefix
-            cluster_id: Restrict to this macro-cluster ID
-            fts_weight: RRF weight for FTS5 results
-            vec_weight: RRF weight for vector results
-            limit: Max results to return
-            fts_k: Internal FTS5 candidate pool size
-            vec_k: Internal vector candidate pool size
-
-        Returns:
-            List of dicts with node metadata + ``combined_score``.
         """
-        rrf_constant = 60.0  # Standard RRF constant
+        rrf_constant = 60.0
 
         # --- FTS5 pass ---
         fts_results = self.search_fts5(
-            query, path_prefix=path_prefix, cluster_id=cluster_id, limit=fts_k
+            query,
+            path_prefix=path_prefix,
+            cluster_id=cluster_id,
+            symbol_types=symbol_types,
+            limit=fts_k,
+            is_doc=is_doc,
+            allow_or_fallback=allow_or_fallback,
         )
         fts_scores: Dict[str, float] = {}
         fts_nodes: Dict[str, Dict] = {}
@@ -1395,7 +1785,12 @@ class UnifiedWikiDB:
         vec_nodes: Dict[str, Dict] = {}
         if embedding and self._vec_available:
             vec_results = self.search_vec(
-                embedding, k=vec_k, path_prefix=path_prefix, cluster_id=cluster_id
+                embedding,
+                k=vec_k,
+                path_prefix=path_prefix,
+                cluster_id=cluster_id,
+                symbol_types=symbol_types,
+                is_doc=is_doc,
             )
             for rank, r in enumerate(vec_results):
                 nid = r["node_id"]
@@ -1403,11 +1798,17 @@ class UnifiedWikiDB:
                 vec_nodes[nid] = r
 
         # --- Fuse ---
+        q_norm = re.sub(r"\s+", " ", (query or "").strip().lower())
         all_ids = set(fts_scores) | set(vec_scores)
         fused = []
         for nid in all_ids:
             score = fts_scores.get(nid, 0.0) + vec_scores.get(nid, 0.0)
             node_data = fts_nodes.get(nid) or vec_nodes.get(nid, {})
+            sym_name = str(node_data.get("symbol_name") or "").strip().lower()
+            rel_path = str(node_data.get("rel_path") or "").strip().lower()
+            file_stem = Path(rel_path).stem.lower() if rel_path else ""
+            if q_norm and (sym_name == q_norm or file_stem == q_norm):
+                score += 0.005
             entry = dict(node_data)
             entry["combined_score"] = score
             fused.append(entry)
@@ -1717,6 +2118,164 @@ class UnifiedWikiDB:
         return G
 
     # ══════════════════════════════════════════════════════════════════
+    # WIKI PAGES + FTS5
+    # ══════════════════════════════════════════════════════════════════
+
+    def has_wiki_pages(self) -> bool:
+        """Return True when ``wiki_pages`` table exists and has at least one row."""
+        if not self._table_exists("wiki_pages"):
+            return False
+        row = self.conn.execute("SELECT 1 FROM wiki_pages LIMIT 1").fetchone()
+        return row is not None
+
+    def upsert_wiki_pages(self, pages: List[Dict[str, str]]) -> int:
+        """Replace generated wiki pages and rebuild ``wiki_pages_fts`` atomically."""
+        if self._readonly:
+            raise RuntimeError("Cannot upsert_wiki_pages on a readonly UnifiedWikiDB")
+        self.conn.executescript(_SCHEMA_WIKI_PAGES)
+        self.conn.executescript(_SCHEMA_WIKI_PAGES_FTS5)
+        self.conn.execute("DELETE FROM wiki_pages")
+        self.conn.execute("DELETE FROM wiki_pages_fts")
+
+        page_rows: List[Tuple[str, str, str, str, int]] = []
+        fts_rows: List[Tuple[str, str, str, str, str]] = []
+        seen_paths: Set[str] = set()
+        for page in pages or []:
+            page_path = (page.get("page_path") or "").strip().replace("\\", "/").lstrip("/")
+            if not page_path or page_path in seen_paths:
+                continue
+            seen_paths.add(page_path)
+            content = page.get("content") or ""
+            title = (page.get("title") or Path(page_path).stem).strip()
+            section = (page.get("section") or "").strip()
+            line_count = len(content.splitlines()) if content else 0
+            page_rows.append((page_path, title, section, content, line_count))
+            fts_rows.append((
+                page_path,
+                title,
+                section,
+                _split_identifier_tokens(title, page_path),
+                content,
+            ))
+
+        if page_rows:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO wiki_pages "
+                "(page_path, title, section, content, line_count) VALUES (?, ?, ?, ?, ?)",
+                page_rows,
+            )
+            self.conn.executemany(
+                "INSERT INTO wiki_pages_fts "
+                "(page_path, title, section, path_tokens, content) VALUES (?, ?, ?, ?, ?)",
+                fts_rows,
+            )
+        self.conn.commit()
+        return len(page_rows)
+
+    def list_wiki_pages(self, limit: int = 500) -> List[Dict[str, Any]]:
+        """List generated wiki pages with section, title, and line count."""
+        if not self._table_exists("wiki_pages"):
+            return []
+        rows = self.conn.execute(
+            "SELECT page_path, title, section, line_count FROM wiki_pages "
+            "ORDER BY CASE WHEN page_path = 'README.md' THEN 0 ELSE 1 END, "
+            "section ASC, page_path ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_wiki_page(
+        self, page_path: str, offset: int = 0, limit: int = 200
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch a generated wiki page with 0-based line slicing."""
+        if not self._table_exists("wiki_pages"):
+            return None
+        norm = (page_path or "").strip().replace("\\", "/").lstrip("/")
+        if norm.startswith("wiki_pages/"):
+            norm = norm[len("wiki_pages/"):]
+        if not norm:
+            return None
+
+        row = self.conn.execute(
+            "SELECT page_path, title, section, content, line_count FROM wiki_pages "
+            "WHERE page_path = ? OR LOWER(page_path) = LOWER(?) LIMIT 1",
+            (norm, norm),
+        ).fetchone()
+        if row is None:
+            row = self.conn.execute(
+                "SELECT page_path, title, section, content, line_count FROM wiki_pages "
+                "WHERE page_path GLOB ? OR LOWER(title) = LOWER(?) "
+                "ORDER BY length(page_path) ASC LIMIT 1",
+                (f"*{norm}", norm),
+            ).fetchone()
+        if row is None:
+            return None
+
+        content = row["content"] or ""
+        lines = content.splitlines()
+        total_lines = len(lines)
+        start_idx = max(0, int(offset or 0))
+        page_limit = max(1, min(int(limit or 200), 400))
+        sliced = lines[start_idx : start_idx + page_limit]
+        end_line = start_idx + len(sliced)
+        return {
+            "page_path": row["page_path"],
+            "title": row["title"] or "",
+            "section": row["section"] or "",
+            "total_lines": total_lines,
+            "start_line": start_idx + 1 if sliced else start_idx,
+            "end_line": end_line,
+            "content": "\n".join(sliced),
+            "truncated": end_line < total_lines,
+        }
+
+    def search_wiki_pages(self, query: str, limit: int = 8) -> List[Dict[str, Any]]:
+        """BM25-ranked FTS5 search over generated wiki pages with highlights."""
+        if not query or not query.strip():
+            return []
+        if not self._table_exists("wiki_pages_fts"):
+            return []
+        safe_query = _sanitize_fts5_query(query)
+        if not safe_query:
+            return []
+
+        cap = max(1, min(int(limit or 8), 25))
+        sql = """
+        SELECT
+            p.page_path,
+            p.title,
+            p.section,
+            p.line_count,
+            bm25(wiki_pages_fts, 0.0, 8.0, 4.0, 5.0, 1.0) AS fts_rank,
+            snippet(wiki_pages_fts, 4, '>>>', '<<<', '...', 36) AS snippet
+        FROM wiki_pages_fts
+        JOIN wiki_pages p ON wiki_pages_fts.page_path = p.page_path
+        WHERE wiki_pages_fts MATCH ?
+        ORDER BY fts_rank
+        LIMIT ?
+        """
+
+        def _exec(expr: str) -> List[Dict[str, Any]]:
+            try:
+                rows = self.conn.execute(sql, (expr, cap)).fetchall()
+                return [_attach_score_norm(dict(r)) for r in rows]
+            except sqlite3.OperationalError:
+                return []
+
+        results = _exec(safe_query)
+        if len(results) < min(3, cap):
+            or_query = _build_fts5_or_query(query)
+            if or_query and or_query != safe_query:
+                seen = {r["page_path"] for r in results}
+                for row in _exec(or_query):
+                    if row["page_path"] not in seen:
+                        seen.add(row["page_path"])
+                        results.append(row)
+                        if len(results) >= cap:
+                            break
+        return results[:cap]
+
+    # ══════════════════════════════════════════════════════════════════
     # METADATA
     # ══════════════════════════════════════════════════════════════════
 
@@ -1730,6 +2289,8 @@ class UnifiedWikiDB:
 
     def get_meta(self, key: str, default: Any = None) -> Any:
         """Retrieve a metadata value. Returns *default* if not found."""
+        if not self._table_exists("wiki_meta"):
+            return default
         row = self.conn.execute(
             "SELECT value FROM wiki_meta WHERE key = ?", (key,)
         ).fetchone()

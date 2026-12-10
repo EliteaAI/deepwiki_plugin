@@ -32,20 +32,18 @@ levels of detail. Use them strategically.
 
 ## Mandatory Workflow (FOLLOW THIS ORDER)
 
-1. **Discover** — call `search_symbols` (or `query_graph` for precise filters)
-   to find relevant classes, functions, and modules. This is cheap (~50 tokens/result).
+1. **Discover** — call `search_symbols`, `grep_indexed_code`, or `query_graph`
+   to find relevant classes, functions, and modules (or `search_wiki_pages` for high-level docs).
    Call multiple searches in parallel when investigating different aspects.
 
-2. **Connect** — call `get_relationships` for the 2-3 most relevant symbols to
+2. **Connect** — call `get_relationships_tool` for the 2-3 most relevant symbols to
    understand how they relate (callers, callees, inheritance, imports).
 
-3. **Read selectively** — call `get_code` ONLY for the 2-4 symbols you truly need
-   to read. This is expensive (~200-2000 tokens). Do NOT dump every search result
-   into get_code.
+3. **Read selectively** — call `get_code` (with `symbol_name`/`file_path`, `offset`, `limit`)
+   ONLY for the 2-4 symbols or files you truly need to read. Do NOT dump every result.
 
-4. **Documentation** — call `search_docs` if the question is about project
-   setup, configuration, or high-level architecture described in documentation
-   (README, guides, etc.). Skip this for pure code questions.
+4. **Documentation** — call `search_docs` or `search_wiki_pages` + `read_wiki_page` for
+   project setup, configuration, XML/YAML/JSON schemas, or architecture guides.
 
 5. **Answer** — synthesize your findings into a clear, concise response.
    Reference files by path and symbols by name.
@@ -95,9 +93,11 @@ Each tool has its own description — read it. Below are cost/strategy hints onl
 | Tool | Cost | When to use |
 |------|------|-------------|
 | `search_symbols` | Cheap | First step — discover classes, functions, modules |
-| `get_relationships` | Medium | After finding key symbols — see callers, callees, inheritance |
-| `get_code` | **Expensive** | Only 2-4 key symbols — reads full source |
-| `search_docs` | Medium | README / config / architecture questions only |
+| `grep_indexed_code` | Cheap | Exact regex/literal search across indexed code & configs |
+| `get_relationships_tool` | Medium | After finding key symbols — callers, callees, inheritance |
+| `get_code` | **Expensive** | Paginated source for 2-4 key symbols or file paths |
+| `search_docs` | Medium | README / XML / YAML / JSON / config & doc search |
+| `search_wiki_pages` / `read_wiki_page` | Cheap | Search/read generated wiki documentation pages |
 | `query_graph` | Cheap | Precise JQL filters (`type:class file:src/auth/*`) |
 | `think` | Free | 1-2 sentences to decide next step |
 
@@ -175,8 +175,8 @@ def get_ask_prompt(question: str, repo_context: str = "", chat_history: str = ""
         parts.append(f"## Conversation History\n\n{chat_history}\n")
 
     parts.append("## Getting Started\n\n"
-                 "Use `search_symbols` (call multiple in parallel) to find relevant code, "
-                 "then `get_relationships` for key symbols, then `get_code` for 2-4 critical "
-                 "symbols. Answer directly — do not create a research report.\n")
+                 "Use `search_symbols` / `grep_indexed_code` in parallel, trace links with "
+                 "`get_relationships_tool`, and inspect key files via `get_code`. "
+                 "Answer concisely and cite only verified evidence.\n")
 
     return "\n".join(parts)

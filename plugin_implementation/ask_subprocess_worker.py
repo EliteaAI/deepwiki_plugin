@@ -99,19 +99,12 @@ def _emit_thinking_step(step_type: str, title: str, content: str, metadata: Opti
 
 def _build_llm_and_embeddings(llm_settings: Dict[str, Any], embedding_model: Any):
     """Build LLM and embeddings from settings."""
-    from langchain_openai import ChatOpenAI
     from langchain_openai.embeddings import OpenAIEmbeddings
+    from .prompt_caching import build_chat_model, resolve_llm_provider
 
-    # Detect provider
-    provider = llm_settings.get("provider", "openai")
-    
-    # Normalize field names
     api_base = llm_settings.get("api_base") or llm_settings.get("openai_api_base")
     api_key = llm_settings.get("api_key") or llm_settings.get("openai_api_key")
-    model_name = llm_settings.get("model_name", "gpt-4o-mini")
     organization = llm_settings.get("organization")
-    max_retries = llm_settings.get("max_retries", 2)
-    max_tokens = llm_settings.get("max_tokens", 4096)  # Lower for Ask responses
     default_headers = llm_settings.get("default_headers", {})
 
     if not api_base:
@@ -119,49 +112,25 @@ def _build_llm_and_embeddings(llm_settings: Dict[str, Any], embedding_model: Any
     if not api_key:
         raise ValueError("llm_settings.api_key is required")
 
+    provider = resolve_llm_provider(llm_settings)
+    llm = build_chat_model(llm_settings, default_max_tokens=4096)
+
     if provider == "anthropic":
-        from langchain_anthropic import ChatAnthropic
-
-        anthropic_base_url = api_base.rstrip("/")
-        if anthropic_base_url.endswith("/v1"):
-            anthropic_base_url = anthropic_base_url[:-3]
-
         if not default_headers:
             default_headers = {
                 "openai-organization": str(organization) if organization else "",
-                "Authorization": f"Bearer {api_key}"
+                "Authorization": f"Bearer {api_key}",
             }
-
-        llm = ChatAnthropic(
-            model=model_name,
-            api_key=api_key,
-            base_url=anthropic_base_url,
-            max_tokens=max_tokens,
-            temperature=model_temperature(llm_settings),
-            max_retries=max_retries,
-            streaming=False,
-            default_headers=default_headers,
+        embeddings_base_url = (
+            api_base if api_base.endswith("/v1") else api_base.rstrip("/") + "/v1"
         )
-        embeddings_base_url = api_base if api_base.endswith("/v1") else api_base.rstrip("/") + "/v1"
     else:
-        # OpenAI
-        temperature = model_temperature(llm_settings)
-        
-        llm = ChatOpenAI(
-            model=model_name,
-            temperature=temperature,
-            api_key=api_key,
-            base_url=api_base,
-            organization=organization,
-            default_headers=default_headers or None,
-            max_retries=max_retries,
-            streaming=False,
-            max_tokens=max_tokens,
-        )
         embeddings_base_url = api_base
 
     # Build embeddings
-    embedding_model_name = embedding_model if isinstance(embedding_model, str) else "text-embedding-3-large"
+    embedding_model_name = (
+        embedding_model if isinstance(embedding_model, str) else "text-embedding-3-large"
+    )
     if isinstance(embedding_model, dict):
         embedding_model_name = embedding_model.get("model_name", embedding_model_name)
 
@@ -342,6 +311,15 @@ async def run_ask_agentic_async(payload: Dict[str, Any]) -> Dict[str, Any]:
                 )
 
                 if _udb_path and os.path.isfile(_udb_path):
+                    from .wiki_pages_indexer import maybe_backfill_wiki_pages
+
+                    _backfilled = maybe_backfill_wiki_pages(
+                        _udb_path, repo_identifier_override, canonical_repo_identifier, llm_settings
+                    )
+                    if _backfilled:
+                        _print(
+                            f"[UNIFIED_RETRIEVER] Backfilled {_backfilled} wiki pages into {_udb_path}"
+                        )
                     _udb = UnifiedWikiDB(_udb_path, readonly=True)
                     _embed_fn = None
                     if embeddings and hasattr(embeddings, 'embed_query'):
@@ -746,6 +724,15 @@ def run_ask(payload: Dict[str, Any]) -> Dict[str, Any]:
                 )
 
                 if _udb_path and os.path.isfile(_udb_path):
+                    from .wiki_pages_indexer import maybe_backfill_wiki_pages
+
+                    _backfilled = maybe_backfill_wiki_pages(
+                        _udb_path, repo_identifier_override, canonical_repo_identifier, llm_settings
+                    )
+                    if _backfilled:
+                        _print(
+                            f"[UNIFIED_RETRIEVER] Backfilled {_backfilled} wiki pages into {_udb_path}"
+                        )
                     _udb = UnifiedWikiDB(_udb_path, readonly=True)
                     _embed_fn = None
                     if embeddings and hasattr(embeddings, 'embed_query'):

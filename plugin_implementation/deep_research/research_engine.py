@@ -13,28 +13,33 @@ rather than LangChain callbacks, as DeepAgents is built on LangGraph.
 """
 
 import logging
-from typing import Any, Optional, Callable, Dict, AsyncGenerator
+import os
+from typing import Any, Optional, Callable, Dict, AsyncGenerator, List
 from datetime import datetime
 from dataclasses import dataclass
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 
-from deepagents import create_deep_agent
-from deepagents.backends import StateBackend
-
 from .research_tools import create_codebase_tools
 from .research_prompts import (
     RESEARCH_INSTRUCTIONS,
-    get_research_prompt
+    get_research_instructions,
+    get_research_prompt,
 )
 from ..budget_errors import budget_error_result
-from ..llm_content import message_text, model_temperature
+from ..llm_content import message_text
+from ..prompt_caching import (
+    UsageAccumulator,
+    build_agent_middleware,
+    build_chat_model,
+    synthesize_on_recursion_limit,
+)
 
 logger = logging.getLogger(__name__)
 
 # Safety limits
-MAX_ITERATIONS = 15
+MAX_ITERATIONS = int(os.environ.get("DEEPWIKI_RESEARCH_MAX_ITERATIONS", "15"))
 
 
 @dataclass
@@ -113,63 +118,51 @@ class DeepResearchEngine:
         self.error: Optional[str] = None
     
     def _build_model(self) -> BaseChatModel:
-        """Build the LLM from settings.
-        
-        Always uses ChatOpenAI because we're going through a LiteLLM proxy
-        that handles auth with JWT tokens and routes to the appropriate backend
-        (OpenAI, Anthropic, etc.) based on the model name.
-        """
-        api_base = self.llm_settings.get('api_base') or self.llm_settings.get('openai_api_base')
-        api_key = self.llm_settings.get('api_key') or self.llm_settings.get('openai_api_key')
-        model_name = self.llm_settings.get('model_name', 'gpt-4o-mini')
-        max_tokens = self.llm_settings.get('max_tokens', 16384)  # Default to 16k for comprehensive reports
-        
-        # Always use ChatOpenAI for proxy-based setups
-        # The proxy handles routing to Anthropic/OpenAI/etc based on model name
-        from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
-            model=model_name,
-            api_key=api_key,
-            base_url=api_base,
-            default_headers=self.llm_settings.get('default_headers') or None,
-            temperature=model_temperature(self.llm_settings),
-            max_tokens=max_tokens,
+        """Build the LLM from settings, respecting provider and 16k output cap."""
+        max_cap = int(os.environ.get("DEEPWIKI_RESEARCH_MAX_TOKENS", "16384"))
+        return build_chat_model(
+            self.llm_settings,
+            default_max_tokens=16384,
+            max_tokens_cap=max_cap,
         )
-    
+
     def _create_agent(self):
+        """Create a lean progressive LangGraph agent with Anthropic rolling prompt caching.
+
+        Replaces ``create_deep_agent`` so TodoListMiddleware, FilesystemMiddleware,
+        and SubAgentMiddleware (including implicit ``general-purpose`` subagents) are
+        never injected.
         """
-        Create the DeepAgents agent with all middleware and tools.
-        
-        Uses create_deep_agent which provides:
-        - TodoListMiddleware (write_todos, read_todos)
-        - FilesystemMiddleware (ls, read_file, write_file, edit_file, glob, grep)
-        - SummarizationMiddleware (auto-summarize at 170K tokens)
-        """
+        from langchain.agents import create_agent
+
         model = self.llm_client or self._build_model()
-        
-        # Create our custom codebase tools (no callback - we get events from stream)
-        # Pass FTS5 index from graph_manager if available (uses property for feature-flag gating)
+
         fts_index = getattr(self.graph_manager, 'fts_index', None) if self.graph_manager else None
         custom_tools = create_codebase_tools(
             retriever_stack=self.retriever_stack,
             graph_manager=self.graph_manager,
             code_graph=self.code_graph,
             repo_analysis=self.repo_analysis,
-            event_callback=None,  # Not needed - using LangGraph stream
+            event_callback=None,  # Events come from LangGraph stream
             graph_text_index=fts_index,
             query_service=self.query_service,
+            progressive=True,
         )
-        
-        # Create the DeepAgents agent (no subagents - they add complexity without benefit)
-        agent = create_deep_agent(
+
+        summarize_tokens = int(os.environ.get("DEEPWIKI_RESEARCH_SUMMARIZE_TOKENS", "90000"))
+        agent_middleware = build_agent_middleware(
+            model,
+            summarize_max_tokens=summarize_tokens,
+            keep_messages=8,
+        )
+        system_prompt = get_research_instructions(max_iterations=self.config.max_iterations)
+
+        return create_agent(
             model=model,
             tools=custom_tools,
-            system_prompt=RESEARCH_INSTRUCTIONS,
-            subagents=[],  # Disabled - single agent with parallel tool calling is more efficient
-            backend=(self.backend if self.backend is not None else (lambda rt: StateBackend(rt))),
+            system_prompt=system_prompt,
+            middleware=agent_middleware,
         )
-        
-        return agent
     
     async def research(
         self,
@@ -199,7 +192,9 @@ class DeepResearchEngine:
         self.error = None
         
         step_count = 0
-        
+        usage = UsageAccumulator()
+        collected_findings: List[str] = []
+
         # Yield start event
         yield {
             'event_type': 'research_start',
@@ -209,11 +204,13 @@ class DeepResearchEngine:
                 'timestamp': datetime.now().isoformat()
             }
         }
-        
+
         try:
+            from langgraph.errors import GraphRecursionError
+
             # Create the agent
             agent = self._create_agent()
-            
+
             # Build research prompt with context
             repo_context = self._get_repo_context()
             research_prompt = get_research_prompt(
@@ -221,109 +218,114 @@ class DeepResearchEngine:
                 topic=question,
                 context=repo_context
             )
-            
-            # Prepare input message
+
+            # Prepare input message & bounded recursion budget
             stream_input = {"messages": [{"role": "user", "content": research_prompt}]}
-            
-            # Stream with dual mode: messages for tool calls, updates for todos/state
-            async for chunk in agent.astream(
-                stream_input,
-                stream_mode=["messages", "updates"],
-                # config={"recursion_limit": self.config.max_iterations * 10}
-            ):
-                # Handle different chunk formats
-                if not isinstance(chunk, tuple) or len(chunk) != 2:
-                    continue
-                
-                stream_mode, data = chunk
-                
-                # Handle UPDATES stream - todo changes and state updates
-                if stream_mode == "updates":
-                    if not isinstance(data, dict):
+            recursion_limit = max(25, int(self.config.max_iterations) * 2 + 5)
+
+            try:
+                async for chunk in agent.astream(
+                    stream_input,
+                    stream_mode=["messages", "updates"],
+                    config={"recursion_limit": recursion_limit},
+                ):
+                    if not isinstance(chunk, tuple) or len(chunk) != 2:
                         continue
-                    
-                    # Extract node updates
-                    for node_name, node_data in data.items():
-                        if not isinstance(node_data, dict):
+
+                    stream_mode, data = chunk
+
+                    if stream_mode == "updates":
+                        if not isinstance(data, dict):
                             continue
-                        
-                        # Check for todo updates from TodoListMiddleware
-                        if "todos" in node_data:
-                            new_todos = node_data["todos"]
-                            if new_todos != self.current_todos:
-                                self.current_todos = new_todos
-                                yield {
-                                    'event_type': 'todo_update',
-                                    'data': {
-                                        'todos': new_todos,
-                                        'timestamp': datetime.now().isoformat()
+
+                        for _node_name, node_data in data.items():
+                            if not isinstance(node_data, dict):
+                                continue
+                            if "todos" in node_data:
+                                new_todos = node_data["todos"]
+                                if new_todos != self.current_todos:
+                                    self.current_todos = new_todos
+                                    yield {
+                                        'event_type': 'todo_update',
+                                        'data': {
+                                            'todos': new_todos,
+                                            'timestamp': datetime.now().isoformat()
+                                        }
                                     }
-                                }
-                
-                # Handle MESSAGES stream - tool calls and responses
-                elif stream_mode == "messages":
-                    if not isinstance(data, tuple) or len(data) != 2:
-                        continue
-                    
-                    message, metadata = data
-                    
-                    # AI message with tool calls
-                    if isinstance(message, AIMessage):
-                        # Check for tool calls
-                        if hasattr(message, 'tool_calls') and message.tool_calls:
-                            for tool_call in message.tool_calls:
-                                step_count += 1
-                                # Get tool call id for linking with result
-                                tool_call_id = tool_call.get('id', f"call_{step_count}")
-                                tool_name = tool_call.get('name', 'unknown')
-                                yield {
-                                    'event_type': 'thinking_step',
-                                    'data': {
-                                        'step': step_count,
-                                        'type': 'tool_call',
-                                        'tool': tool_name,
-                                        'tool_call_id': tool_call_id,  # Include ID for linking
-                                        'call_id': tool_call_id,  # Also as call_id for compatibility
-                                        'input': str(tool_call.get('args', {}))[:500],
-                                        'timestamp': datetime.now().isoformat()
+
+                    elif stream_mode == "messages":
+                        if not isinstance(data, tuple) or len(data) != 2:
+                            continue
+
+                        message, metadata = data
+
+                        if isinstance(message, AIMessage):
+                            usage.record(message)
+                            if hasattr(message, 'tool_calls') and message.tool_calls:
+                                for tool_call in message.tool_calls:
+                                    step_count += 1
+                                    tool_call_id = tool_call.get('id', f"call_{step_count}")
+                                    tool_name = tool_call.get('name', 'unknown')
+                                    yield {
+                                        'event_type': 'thinking_step',
+                                        'data': {
+                                            'step': step_count,
+                                            'type': 'tool_call',
+                                            'tool': tool_name,
+                                            'tool_call_id': tool_call_id,
+                                            'call_id': tool_call_id,
+                                            'input': str(tool_call.get('args', {}))[:500],
+                                            'timestamp': datetime.now().isoformat()
+                                        }
                                     }
+
+                            final_text = message_text(message)
+                            if final_text and not message.tool_calls:
+                                self.final_report = final_text
+
+                        elif isinstance(message, ToolMessage):
+                            step_count += 1
+                            content_str = str(message.content) if message.content else ""
+                            tool_name = getattr(message, 'name', None) or metadata.get('tool', 'tool')
+                            if content_str and len(collected_findings) < 40:
+                                collected_findings.append(f"[{tool_name}]\n{content_str[:3000]}")
+                            yield {
+                                'event_type': 'thinking_step',
+                                'data': {
+                                    'step': step_count,
+                                    'type': 'tool_result',
+                                    'tool': tool_name,
+                                    'tool_call_id': message.tool_call_id,
+                                    'call_id': message.tool_call_id,
+                                    'output_length': len(content_str),
+                                    'output_preview': content_str[:300] + "..." if len(content_str) > 300 else content_str,
+                                    'output': content_str[:500],
+                                    'timestamp': datetime.now().isoformat()
                                 }
-                        
-                        # Check for final content (no tool calls = final response)
-                        final_text = message_text(message)
-                        if final_text and not message.tool_calls:
-                            self.final_report = final_text
-                    
-                    # Tool response message
-                    elif isinstance(message, ToolMessage):
-                        step_count += 1
-                        content_str = str(message.content) if message.content else ""
-                        # Get tool name from metadata if available
-                        tool_name = getattr(message, 'name', None) or metadata.get('tool', 'tool')
-                        yield {
-                            'event_type': 'thinking_step',
-                            'data': {
-                                'step': step_count,
-                                'type': 'tool_result',
-                                'tool': tool_name,  # Include tool name for display
-                                'tool_call_id': message.tool_call_id,
-                                'call_id': message.tool_call_id,  # Also as call_id for compatibility
-                                'output_length': len(content_str),
-                                'output_preview': content_str[:300] + "..." if len(content_str) > 300 else content_str,
-                                'output': content_str[:500],  # Also as 'output' for frontend
-                                'timestamp': datetime.now().isoformat()
                             }
-                        }
-            
+            except GraphRecursionError:
+                logger.warning(
+                    "DeepResearchEngine hit recursion_limit=%d; synthesizing collected findings",
+                    recursion_limit,
+                )
+                if not self.final_report:
+                    synth_model = self.llm_client or self._build_model()
+                    self.final_report = await synthesize_on_recursion_limit(
+                        synth_model, question, collected_findings, is_research=True
+                    )
+
+            logger.info(usage.summary_line("DeepResearch usage"))
+
             # Research completed
             self.status = 'completed'
-            
+
             yield {
                 'event_type': 'research_complete',
                 'data': {
                     'session_id': self.session_id,
                     'report': self.final_report,
                     'todos': self.current_todos,
+                    'usage': usage.to_dict(),
                     'timestamp': datetime.now().isoformat()
                 }
             }
