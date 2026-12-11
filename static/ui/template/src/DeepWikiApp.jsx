@@ -512,6 +512,8 @@ const FIELD_LABEL_OVERRIDES = {
   'code_toolkit': 'Code Toolkit ID',
   'toolkit_configuration_code_repository': 'Code Toolkit ID',
   'code_repository': 'Code Toolkit ID',
+  'toolkit_configuration_included_extensions': 'Included Extensions',
+  'included_extensions': 'Included Extensions',
 };
 
 function formatFieldLabel(key) {
@@ -537,6 +539,17 @@ const FIELD_DEFAULTS = {
   toolkit_configuration_max_tokens: 64000,
   max_tokens: 64000
 };
+
+function withDefaultSettingsFields(settingsPayload) {
+  const base = { ...(settingsPayload || {}) };
+  if (
+    !Object.prototype.hasOwnProperty.call(base, 'toolkit_configuration_included_extensions') &&
+    !Object.prototype.hasOwnProperty.call(base, 'included_extensions')
+  ) {
+    base.toolkit_configuration_included_extensions = '';
+  }
+  return base;
+}
 
 // Storage key prefix for persisting generation state (per-toolkit)
 const GENERATION_STATE_KEY_PREFIX = 'deepwiki_generation_state';
@@ -882,7 +895,7 @@ function DeepWikiApp() {
 
         const data = await response.json();
         setToolkit(data);
-        const settingsPayload = data?.settings || data?.toolkit_config || {};
+        const settingsPayload = withDefaultSettingsFields(data?.settings || data?.toolkit_config || {});
         setSettingsText(JSON.stringify(settingsPayload, null, 2));
         setSettingsData(settingsPayload);
         setSettingsSaved(false);
@@ -3689,7 +3702,7 @@ ${errorInfo.mermaidCode}
       const normalized = updated?.data || updated;
       setToolkit(normalized);
 
-      const nextSettings = normalized?.settings || parsedSettings;
+      const nextSettings = withDefaultSettingsFields(normalized?.settings || parsedSettings);
       setSettingsData(nextSettings || {});
       setSettingsText(JSON.stringify(nextSettings || {}, null, 2));
       setSettingsSaved(true);
@@ -4539,6 +4552,9 @@ ${errorInfo.mermaidCode}
                       if (valueType === 'string') {
                         // Special validation for bucket field
                         const isBucketField = key.toLowerCase().includes('bucket');
+                        const isIncludedExtensionsField =
+                          key === 'toolkit_configuration_included_extensions' ||
+                          key === 'included_extensions';
                         const bucketError = isBucketField ? validateBucketName(value) : null;
                         
                         return (
@@ -4547,11 +4563,19 @@ ${errorInfo.mermaidCode}
                             label={formattedLabel}
                             value={value}
                             onChange={e => handleSettingFieldChange(key, e.target.value)}
+                            placeholder={isIncludedExtensionsField ? '.gs,.pcf,.wsdl,.xml' : undefined}
                             fullWidth
                             size="small"
                             disabled={isReadOnly}
                             error={!!bucketError}
-                            helperText={bucketError || (isBucketField ? 'Lowercase letters, numbers, and hyphens only' : '')}
+                            helperText={
+                              bucketError ||
+                              (isBucketField
+                                ? 'Lowercase letters, numbers, and hyphens only'
+                                : isIncludedExtensionsField
+                                  ? 'Optional comma-separated extensions to index exclusively. Leave empty to index all supported files.'
+                                  : '')
+                            }
                             InputProps={{
                               readOnly: isReadOnly,
                             }}

@@ -1620,6 +1620,11 @@ Do not include any explanation or other text."""
                     _cache_dir = os.path.join(self.runtime_config()["base_path"], "cache")
                     _resolve_branch(repo_config, cache_dir=_cache_dir)
 
+                included_extensions = (
+                    params.get('included_extensions')
+                    if params.get('included_extensions') is not None
+                    else params.get('toolkit_configuration_included_extensions')
+                )
                 result = self.generate_wiki(
                     query=params["query"],
                     llm_settings=params.get('llm_settings') or {},
@@ -1631,6 +1636,7 @@ Do not include any explanation or other text."""
                     # Optional user-facing knobs surfaced from the UI/tool params.
                     planner_mode=params.get('planner_mode') or params.get('planner_type'),
                     exclude_tests=params.get('exclude_tests'),
+                    included_extensions=included_extensions,
                     run_in_subprocess=True,
                 )
             elif tool_name == "ask":

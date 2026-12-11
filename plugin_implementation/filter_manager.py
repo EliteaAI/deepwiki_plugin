@@ -8,10 +8,52 @@ Supports directory exclusions, file exclusions, extension filtering, and size li
 import fnmatch
 import json
 import logging
+import re
 from pathlib import Path
-from typing import Dict, Optional, Set, Any
+from typing import Dict, List, Optional, Set, Any
 
 logger = logging.getLogger(__name__)
+
+
+def parse_included_extensions(raw: Any) -> Optional[List[str]]:
+    """Parse an optional comma/whitespace-separated extension allowlist into normalized '.ext' items.
+
+    Accepts strings (e.g. ``".gs,.pcf,.wsdl"``, ``"gs, *.pcf; .WSDL"``) or
+    iterables of strings. Returns ``None`` when empty or when no valid
+    extensions are provided.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        tokens = [t for t in re.split(r"[,;\s]+", raw.strip()) if t]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        tokens = []
+        for item in raw:
+            if item is None:
+                continue
+            s = str(item).strip()
+            if s:
+                tokens.extend(t for t in re.split(r"[,;\s]+", s) if t)
+    else:
+        return None
+
+    normalized: List[str] = []
+    seen: Set[str] = set()
+    for tok in tokens:
+        ext = tok.strip()
+        if ext.startswith("*"):
+            ext = ext[1:]
+        if not ext or "/" in ext or "\\" in ext or ".." in ext:
+            continue
+        if not ext.startswith("."):
+            ext = "." + ext
+        ext = ext.lower()
+        if len(ext) <= 1 or ext in seen:
+            continue
+        seen.add(ext)
+        normalized.append(ext)
+
+    return normalized or None
 
 
 class FilterManager:
@@ -29,6 +71,8 @@ class FilterManager:
         """
         self.repo_config = self._load_repo_config(repo_config_path)
         self.api_filters = api_filters or {}
+        self._explicit_allowed_extensions = False
+        self._multi_dot_allowed_extensions: Set[str] = set()
         
         # Combined filter sets
         self.excluded_dirs = self._build_excluded_dirs()
@@ -113,22 +157,23 @@ class FilterManager:
         """Build set of allowed file extensions"""
         # Check API filters first
         if 'allowed_extensions' in self.api_filters:
-            extensions = set()
-            for ext in self.api_filters['allowed_extensions']:
-                if not ext.startswith('.'):
-                    ext = '.' + ext
-                extensions.add(ext.lower())
-            return extensions
-        
+            parsed = parse_included_extensions(self.api_filters.get('allowed_extensions'))
+            if parsed:
+                self._explicit_allowed_extensions = True
+                self._multi_dot_allowed_extensions = {e for e in parsed if e.count('.') > 1}
+                return set(parsed)
+
         # Check repo config
         if ('file_filters' in self.repo_config and 
             'allowed_extensions' in self.repo_config['file_filters']):
-            extensions = set()
-            for ext in self.repo_config['file_filters']['allowed_extensions']:
-                if not ext.startswith('.'):
-                    ext = '.' + ext
-                extensions.add(ext.lower())
-            return extensions
+            parsed = parse_included_extensions(self.repo_config['file_filters'].get('allowed_extensions'))
+            if parsed:
+                self._explicit_allowed_extensions = True
+                self._multi_dot_allowed_extensions = {e for e in parsed if e.count('.') > 1}
+                return set(parsed)
+
+        self._explicit_allowed_extensions = False
+        self._multi_dot_allowed_extensions = set()
         
         # If no specific extensions defined, allow common code and doc extensions
         return {
@@ -218,7 +263,11 @@ class FilterManager:
         
         # Check allowed extensions
         if self.allowed_extensions is not None:
-            if file_ext not in self.allowed_extensions:
+            lower_name = file_name.lower()
+            matched_multi_dot = any(
+                lower_name.endswith(ext) for ext in self._multi_dot_allowed_extensions
+            )
+            if file_ext not in self.allowed_extensions and not matched_multi_dot:
                 logger.debug(f"File {file_path} excluded by extension filter ({file_ext} not in allowed)")
                 return False
         
@@ -306,10 +355,15 @@ class FilterManager:
         
         return ext in text_extensions or name in text_names
     
+    def has_explicit_allowed_extensions(self) -> bool:
+        """True when an explicit extension allowlist was configured via API filters or repo.json."""
+        return self._explicit_allowed_extensions
+
     def has_user_filters(self) -> bool:
         """True when API filters or repo.json file filters / size limit are set."""
+        has_api = any(v not in (None, "", [], {}, ()) for v in self.api_filters.values())
         return bool(
-            self.api_filters
+            has_api
             or self.repo_config.get('file_filters')
             or self.max_file_size_configured
         )
