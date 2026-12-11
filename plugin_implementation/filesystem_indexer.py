@@ -335,6 +335,12 @@ class FilesystemRepositoryIndexer:
             # parses (it walks the repo itself). Without them the builder's own
             # walk is kept as is, so unfiltered indexing does not change.
             allowed_files = None
+            explicit_exts = self.filter_manager.has_explicit_allowed_extensions()
+            if explicit_exts and self.filter_manager.allowed_extensions is not None:
+                logger.info(
+                    "Indexing restricted to configured extensions: %s",
+                    sorted(self.filter_manager.allowed_extensions),
+                )
             if limited or self.filter_manager.has_user_filters():
                 allowed_files = set(all_files)
             with resource_monitor("index.graph_analysis", logger):
@@ -342,6 +348,7 @@ class FilesystemRepositoryIndexer:
                     repo_path,
                     stream_documents=stream_documents,
                     allowed_files=allowed_files,
+                    allow_unknown_extensions=explicit_exts,
                 )
             
             # Extract results

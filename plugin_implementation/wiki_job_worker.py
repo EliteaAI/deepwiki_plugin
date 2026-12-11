@@ -216,6 +216,9 @@ def run_wiki_generation(input_data: Dict[str, Any]) -> Dict[str, Any]:
 
     force_rebuild_index = bool(input_data.get("force_rebuild_index", True))
     indexing_method = input_data.get("indexing_method", "filesystem")
+    included_extensions = input_data.get("included_extensions")
+    if included_extensions:
+        log.info(f"Included extensions filter: {included_extensions}")
 
     log.info(f"Starting wiki generation for: {repository}")
     start_time = datetime.now(timezone.utc)
@@ -246,6 +249,7 @@ def run_wiki_generation(input_data: Dict[str, Any]) -> Dict[str, Any]:
         llm=llm,
         embeddings=embeddings,
         indexing_method=indexing_method,
+        included_extensions=included_extensions,
     )
 
     result = wrapper.generate_wiki(query=query)

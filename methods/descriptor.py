@@ -72,7 +72,8 @@ class Method:  # pylint: disable=E1101,R0903,W0201
                             "code_toolkit",
                             "llm_model",
                             "max_tokens",
-                            "embedding_model"
+                            "embedding_model",
+                            "included_extensions"
                         ],
                         "parameters": {
                             "code_toolkit": {
@@ -104,6 +105,12 @@ class Method:  # pylint: disable=E1101,R0903,W0201
                                 "json_schema_extra": {
                                     "configuration_model": "embedding",
                                 }
+                            },
+                            "included_extensions": {
+                                "type": "String",
+                                "required": False,
+                                "default": "",
+                                "description": "Optional comma-separated list of file extensions to index exclusively (e.g. .gs,.pcf,.wsdl). When set, only files with these extensions are indexed and all other files are skipped."
                             }
                         }
                     },
