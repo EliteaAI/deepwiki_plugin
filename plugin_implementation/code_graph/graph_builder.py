@@ -506,7 +506,8 @@ class EnhancedUnifiedGraphBuilder:
                           include_patterns: Optional[List[str]] = None,
                           exclude_patterns: Optional[List[str]] = None,
                           stream_documents: bool = False,
-                          allowed_files: Optional[Set[str]] = None) -> UnifiedAnalysis:
+                          allowed_files: Optional[Set[str]] = None,
+                          allow_unknown_extensions: bool = False) -> UnifiedAnalysis:
         """
         Single pass analysis: parse once, generate chunks + multi-tier code_graph
         
@@ -531,7 +532,11 @@ class EnhancedUnifiedGraphBuilder:
         # Phase 1: Discover files by language
         with resource_monitor("graph_builder.discover_files", logger):
             files_by_language = self._discover_files_by_language(
-                repo_path, include_patterns, exclude_patterns, allowed_files=allowed_files,
+                repo_path,
+                include_patterns,
+                exclude_patterns,
+                allowed_files=allowed_files,
+                allow_unknown_extensions=allow_unknown_extensions,
             )
         
         # Phase 2: Single parse with appropriate parser tier
@@ -696,7 +701,8 @@ class EnhancedUnifiedGraphBuilder:
     def _discover_files_by_language(self, repo_path: str,
                                    include_patterns: Optional[List[str]] = None,
                                    exclude_patterns: Optional[List[str]] = None,
-                                   allowed_files: Optional[Set[str]] = None) -> Dict[str, List[str]]:
+                                   allowed_files: Optional[Set[str]] = None,
+                                   allow_unknown_extensions: bool = False) -> Dict[str, List[str]]:
         """Discover and categorize files by programming language"""
         files_by_language = defaultdict(list)
         
@@ -734,7 +740,7 @@ class EnhancedUnifiedGraphBuilder:
                 
                 if language:
                     files_by_language[language].append(str(file_path))
-                elif doc_type:
+                elif doc_type or allow_unknown_extensions:
                     files_by_language['documentation'].append(str(file_path))
                 else:
                     files_by_language['unknown'].append(str(file_path))
@@ -2701,6 +2707,12 @@ class EnhancedUnifiedGraphBuilder:
         
         for file_path in file_paths:
             try:
+                # Skip binary files (e.g. .pfx certificates) safely before decoding as text
+                with open(file_path, 'rb') as bf:
+                    if b'\x00' in bf.read(4096):
+                        logger.debug(f"Skipping binary file {file_path}")
+                        continue
+
                 # Read file content
                 with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                     content = f.read()

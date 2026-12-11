@@ -245,6 +245,7 @@ def main(argv=None) -> int:
         
         force_rebuild_index = bool(payload.get("force_rebuild_index", True))
         indexing_method = payload.get("indexing_method", "filesystem")
+        included_extensions = payload.get("included_extensions")
 
         _print(f"[worker] Building LLM+embeddings (repo={repository}, branch={active_branch}, provider={provider_type})")
         llm, embeddings, embedding_model_name = _build_llm_and_embeddings(llm_settings, embedding_model)
@@ -282,6 +283,7 @@ def main(argv=None) -> int:
             llm=llm,
             embeddings=embeddings,
             indexing_method=indexing_method,
+            included_extensions=included_extensions,
         )
 
         _print(f"[worker] Starting wiki generation: {query}")

@@ -662,6 +662,7 @@ raise SystemExit(m.main(['--input', {input_path!r}, '--output', {output_path!r}]
                     # Forwarded as env vars by wiki_subprocess_worker.
                     "planner_mode": kwargs.get("planner_mode") or kwargs.get("planner_type"),
                     "exclude_tests": kwargs.get("exclude_tests"),
+                    "included_extensions": kwargs.get("included_extensions"),
                 }
                 
                 # Route to K8s Jobs or subprocess based on environment
@@ -755,6 +756,7 @@ raise SystemExit(m.main(['--input', {input_path!r}, '--output', {output_path!r}]
                 llm=llm,
                 embeddings=embeddings,
                 indexing_method=kwargs.get('indexing_method', 'filesystem'),
+                included_extensions=kwargs.get('included_extensions'),
             )
 
             # Generate the wiki

@@ -16,6 +16,7 @@ from .agents.wiki_graph_optimized import OptimizedWikiGenerationAgent
 from .github_client import StandaloneGitHubClient
 from .retrievers import WikiRetrieverStack
 from .filesystem_indexer import FilesystemRepositoryIndexer
+from .filter_manager import parse_included_extensions
 from .repo_providers import GitCloneConfig
 from .unified_retriever import UNIFIED_RETRIEVER_ENABLED
 from .budget_errors import budget_error_result
@@ -53,6 +54,8 @@ class HybridWikiToolkitWrapper:
         embeddings: Any = None,
         indexing_method: str = "filesystem",  # deprecated (filesystem only)
         cleanup_repos_on_exit: bool = True,
+        api_filters: Optional[Dict[str, Any]] = None,
+        included_extensions: Any = None,
         **kwargs
     ):
         """Initialize the wrapper with configurable multi-provider support"""
@@ -99,6 +102,12 @@ class HybridWikiToolkitWrapper:
         self.force_rebuild_index = force_rebuild_index
         self.indexing_method = "filesystem"  # Only filesystem is supported
         self.cleanup_repos_on_exit = cleanup_repos_on_exit
+
+        merged_filters: Dict[str, Any] = dict(api_filters) if isinstance(api_filters, dict) else {}
+        parsed_exts = parse_included_extensions(included_extensions)
+        if parsed_exts:
+            merged_filters["allowed_extensions"] = parsed_exts
+        self.api_filters: Optional[Dict[str, Any]] = merged_filters or None
 
         # Core components
         self.llm = llm
@@ -228,7 +237,7 @@ class HybridWikiToolkitWrapper:
         self.indexer = FilesystemRepositoryIndexer(
             cache_dir=self.cache_dir,
             model_cache_dir=self.model_cache_dir,
-            api_filters=None,
+            api_filters=self.api_filters,
             max_workers=8,
             cleanup_repos_on_exit=self.cleanup_repos_on_exit,
             # Pass clone_config for multi-provider support
